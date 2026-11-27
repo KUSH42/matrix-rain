@@ -565,7 +565,10 @@ export function initMatrixRain(element, opts = {}) {
   let _rampGeneration = 0;
   let _glitchTimerId  = null;  // setTimeout ID from triggerGlitch; cancelled on destroy
   let _reducedMotion  = false;
-  let _savedSpeedMul  = uniforms.uSpeedMul.value;
+  let _baseSpeedMul   = uniforms.uSpeedMul.value;
+  let _baseWaveAmt    = uniforms.uWaveAmt.value;
+  let _baseEntrainAmt = uniforms.uEntrainAmt.value;
+  let _baseScanSyncAmt = uniforms.uScanSyncAmt.value;
   let _spawnWaveAnim  = null;  // { startTime, endTime, startFront, endFront, easing } or null
   let _scanAnim       = null;  // { state:'sweeping'|'dissolving', startTime, endTime, sweepSpeed, dissolveTime } or null
 
@@ -579,6 +582,20 @@ export function initMatrixRain(element, opts = {}) {
   function _effectiveBloomThreshold(t) {
     if (!_bloomBreathEnabled) return bloomThreshold;
     return bloomThreshold + Math.sin(t * _bloomBreathRate * Math.PI * 2) * _bloomBreathAmp;
+  }
+
+  function _effectiveScanSyncAmt(v) {
+    const clamped = Math.max(0, Math.min(1, v));
+    return _reducedMotion ? Math.min(clamped, 0.65) : clamped;
+  }
+
+  function _applyReducedMotionTargets() {
+    uniforms.uSpeedMul.value   = _reducedMotion ? Math.min(_baseSpeedMul, 2.0) : _baseSpeedMul;
+    uniforms.uWaveAmt.value    = _reducedMotion ? 0.0 : _baseWaveAmt;
+    uniforms.uEntrainAmt.value = _reducedMotion ? Math.min(_baseEntrainAmt, 0.06) : _baseEntrainAmt;
+    if (!_scanAnim) {
+      uniforms.uScanSyncAmt.value = _effectiveScanSyncAmt(_baseScanSyncAmt);
+    }
   }
 
   // ── Per-frame state tick (called by animate() in standalone mode, or by bridge) ──
@@ -669,7 +686,7 @@ export function initMatrixRain(element, opts = {}) {
         }
       } else {
         // ease-out: slow diverge at start, rapid scatter at end
-        uniforms.uScanSyncAmt.value = 1 - tw * tw;
+        uniforms.uScanSyncAmt.value = _effectiveScanSyncAmt(1 - tw * tw);
         if (tw >= 1.0) {
           uniforms.uScanSyncAmt.value = 0.0;
           uniforms.uScanWorldY.value  = 999.0;  // park off-screen
@@ -2180,12 +2197,18 @@ export function initMatrixRain(element, opts = {}) {
       phosphorDecay.value = v;
     },
 
-    setSpeed(v)        { uniforms.uSpeedMul.value = v; },
+    setSpeed(v)        {
+      _baseSpeedMul = v;
+      uniforms.uSpeedMul.value = _reducedMotion ? Math.min(v, 2.0) : v;
+    },
 
     setBrightness(v)     { uniforms.uBrightness.value = v; },
     setBreathAmt(v)      { uniforms.uBreathAmt.value = v; },
     setWaveSpeed(v)      { uniforms.uWaveSpeed.value = v; },
-    setWaveAmt(v)        { uniforms.uWaveAmt.value = v; },
+    setWaveAmt(v)        {
+      _baseWaveAmt = v;
+      uniforms.uWaveAmt.value = _reducedMotion ? 0.0 : v;
+    },
     setWaveCrests(n)     { uniforms.uWaveCrests.value = Math.max(1, Math.round(n)); },
     setHeadWaveSpeed(v)  { this.setWaveSpeed(v); },
     setHeadWaveAmt(v)    { this.setWaveAmt(v); },
@@ -2383,7 +2406,8 @@ export function initMatrixRain(element, opts = {}) {
       if (pitch !== undefined) uniforms.uSpiralPitch.value = Math.max(0, Math.min(Math.PI * 2, pitch));
     },
     setEntrainment(amt, speed = 0.25, crests = 3) {
-      uniforms.uEntrainAmt.value    = Math.max(0, Math.min(0.8, amt));
+      _baseEntrainAmt = Math.max(0, Math.min(0.8, amt));
+      uniforms.uEntrainAmt.value    = _reducedMotion ? Math.min(_baseEntrainAmt, 0.06) : _baseEntrainAmt;
       uniforms.uEntrainSpeed.value  = speed;
       uniforms.uEntrainCrests.value = Math.round(Math.max(1, Math.min(12, crests)));
     },
@@ -2428,12 +2452,20 @@ export function initMatrixRain(element, opts = {}) {
       const cycleHApprox = uniforms.uWorldH.value
                          + uniforms.uNRows.value * uniforms.uCellH.value * 1.9;
       const now       = performance.now() / 1000;
-      const sweepTime = cycleHApprox / speed;
+      const requestedSpeed = Math.max(0.01, speed);
+      const requestedSweepTime = cycleHApprox / requestedSpeed;
+      const effectiveSweepTime = _reducedMotion
+        ? Math.min(requestedSweepTime, 0.9)
+        : requestedSweepTime;
+      const effectiveSpeed = cycleHApprox / effectiveSweepTime;
+      const effectiveDissolveTime = _reducedMotion
+        ? Math.min(Math.max(0, dissolveTime), 0.6)
+        : Math.max(0, dissolveTime);
       uniforms.uScanPhase.value   = 0.0;
-      uniforms.uScanSyncAmt.value = 1.0;
+      uniforms.uScanSyncAmt.value = _effectiveScanSyncAmt(1.0);
       _scanAnim = { state: 'sweeping',
-                    startTime: now, endTime: now + sweepTime,
-                    sweepSpeed: speed, dissolveTime };
+                    startTime: now, endTime: now + effectiveSweepTime,
+                    sweepSpeed: effectiveSpeed, dissolveTime: effectiveDissolveTime };
     },
 
     /**
@@ -2442,7 +2474,8 @@ export function initMatrixRain(element, opts = {}) {
      */
     setScanlineSync(v) {
       _scanAnim = null;
-      uniforms.uScanSyncAmt.value = Math.max(0, Math.min(1, v));
+      _baseScanSyncAmt = Math.max(0, Math.min(1, v));
+      uniforms.uScanSyncAmt.value = _effectiveScanSyncAmt(_baseScanSyncAmt);
     },
 
     /**
@@ -2459,17 +2492,13 @@ export function initMatrixRain(element, opts = {}) {
 
     /**
      * Enable / disable reduced-motion mode.
-     * When enabled: speed is capped at 2×, triggerGlitch is silenced.
-     * When disabled: saved speed multiplier is restored.
+     * When enabled: speed is capped, head wave is removed, entrainment is softened,
+     * scanline sync is capped, and scanline sweeps use shorter lower-intensity timings.
+     * When disabled: requested motion settings are restored.
      */
     setReducedMotion(bool) {
       _reducedMotion = bool;
-      if (bool) {
-        _savedSpeedMul = uniforms.uSpeedMul.value;
-        uniforms.uSpeedMul.value = Math.min(uniforms.uSpeedMul.value, 2.0);
-      } else {
-        uniforms.uSpeedMul.value = _savedSpeedMul;
-      }
+      _applyReducedMotionTargets();
     },
 
     /**
@@ -2669,11 +2698,11 @@ export function initMatrixRain(element, opts = {}) {
         density:          u.uDensity.value,
         reverseChance:    u.uReverseChance?.value ?? 0,
         breathAmt:        u.uBreathAmt.value,
-        waveEnabled:      u.uWaveAmt.value > 0,
-        waveAmt:          u.uWaveAmt.value,
+        waveEnabled:      _baseWaveAmt > 0,
+        waveAmt:          _baseWaveAmt,
         waveSpeed:        u.uWaveSpeed.value,
         waveCrests:       u.uWaveCrests.value,
-        entrainAmt:       u.uEntrainAmt.value,
+        entrainAmt:       _baseEntrainAmt,
         entrainSpeed:     u.uEntrainSpeed.value,
         entrainCrests:    u.uEntrainCrests.value,
         drip:             u.uDripAmt.value,
@@ -2705,7 +2734,7 @@ export function initMatrixRain(element, opts = {}) {
         densityOut:       u.uDensityOuter.value,
         heightFade:       u.uHeightFade.value,
         spawnFront:       u.uSpawnWaveFront.value,
-        scanSync:         u.uScanSyncAmt.value,
+        scanSync:         _baseScanSyncAmt,
         scanPhase:        u.uScanPhase.value,
         // Post-processing (rain mode only — no-ops in other modes)
         bloomThreshold:   bloomThreshold,

@@ -196,7 +196,7 @@ All items go in `specs/` before implementation.
   - **D2 Velocity-aware tolerance**: `dynTol = max(tol, colSpeed * uSpeedMul * dt * 1.5)` applied to head-lock proximity check
   - **D3 VP projection cache**: `_msgReserveScreenXs = new Float32Array(reserveStart)` allocated at `showMessage`; populated once at start of revealing tick; replaces old per-tick `camera.updateMatrixWorld()` call; reset in `_clearAllLocks`
   - **Files**: `matrix-rain-tsl.js`, `matrix-rain-webgpu.js`
-- [ ] `prefers-reduced-motion` — disable/reduce heat, god rays, burst bloom
+- [ ] `prefers-reduced-motion` — further reduce heat, god rays, burst bloom
 - [ ] README.md — public documentation before any npm/gh-pages publish
 - [ ] `package.json` npm publish — subpath exports already wired
 
@@ -209,3 +209,18 @@ All items go in `specs/` before implementation.
   - `matrix-rain-tsl.js`: 3 new uniforms (`uEolFlash`, `uEolFreezeStart`, `uEolFadeStart`); `vCyclePhase` varying (forward cyclePhase passed to fragment); `vCyclePhase.assign(0.0)` in unconditional defaults; `vCyclePhase.assign(cyclePhase)` in vertex Fn; `0.88` → `uEolFadeStart` in `deathRamp` smoothstep; terminal flash Gaussian block (after drip, before flashBucket); glyph freeze `select()` replacing `changeTick`
   - `matrix-rain-webgpu.js`: `setEolFlash(v)`, `setEolFreezeStart(v)`, `setEolFadeStart(v)` handle methods
   - `matrix-3d.html`: 3 sliders in Glyph FX sub-panel; `linkSlider` bindings; `collectSettings`/`applySettings` wired
+- [x] **SPEC-motion-layer-composition** — motion precedence pass completed
+  - `matrix-rain-tsl.js`: scan phase lock now attenuates head-wave placement by
+    `(1 - uScanSyncAmt)`, so scanline boot owns visible cycle alignment while
+    natural speed-domain modulation continues internally
+  - `matrix-rain-webgpu.js`: reduced-motion policy now targets perceptual
+    intensity instead of only speed; it caps overall speed, zeros head wave,
+    softens speed entrainment, caps manual scan sync, shortens scanline sweep
+    timing, and preserves requested base settings for restoration
+  - `matrix-rain-webgpu.js`: preset snapshots now store requested head wave,
+    entrainment, and scan sync values instead of reduced-motion-clamped runtime
+    values
+  - `matrix-3d.html`: motion controls now distinguish ordinary motion from
+    special modes and explain scanline / entrainment ownership more clearly
+  - `CLAUDE.md`: documents the canonical motion stack, precedence rules, and
+    current reduced-motion behavior

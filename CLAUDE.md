@@ -107,6 +107,30 @@ async function animate(ts) {
 // in destroy: cancelAnimationFrame(s.animRef.id);
 ```
 
+### Motion stack
+
+The project uses one canonical motion stack. Use these layers when you reason
+about behavior, defaults, or new features. If a feature does not fit one of
+these layers, document the new ownership before you add it.
+
+1. Geometry identity: cluster seeds, squad seeds, and per-column seeds.
+2. Activation gates: density, spawn wave, startup cascade, frustum visibility,
+   and message reserve conditions.
+3. Base speed: `aSpeed` and cluster speed range.
+4. Speed modulation: breathing, burst participation, radial zone speed, and
+   speed entrainment. These combine multiplicatively.
+5. Cycle seed selection: `mix(aSquadPhase, aSeed, uSquadCoherence)`.
+6. Natural cycle position:
+   `time * effectiveSpeed * speedMul + phaseSeed * cycleH`.
+7. Global cycle override: scan phase lock.
+8. Directional interpretation: reverse chance.
+9. Positional offsets: head wave, then category-C spatial transforms.
+10. Hard overrides: message lock and frozen state.
+
+This precedence is normative. Message lock and frozen state beat scan phase
+lock. Scan phase lock beats ordinary motion layers. Head wave is the primary
+ordinary positional sweep, while speed entrainment stays speed-only.
+
 ---
 
 ## API
@@ -150,6 +174,7 @@ Returns a control handle with methods below.
 | `setVignette(v)` | Vignette strength 0–1 |
 | `setScanlines(v)` | Scanline opacity 0–0.2 |
 | `setHoloAberration(v)` | Screen-space chromatic aberration in holo pass 0–0.015 |
+| `setReducedMotion(bool)` | Apply the reduced-motion policy. Caps speed, removes head wave, softens speed entrainment, and shortens or softens scanline boot behavior while preserving cluster and squad identity. |
 | `setBrightness(v)` | Output brightness multiplier 0.2–2.0 |
 | `setBreathAmt(v)` | Speed-oscillation amplitude 0–3 (0=off, 1=±15% speed) |
 | `setWaveSpeed(v)` | Head wave angular speed in rad/s (default 0.15) |
@@ -442,5 +467,17 @@ TSL nodes, or the DOM must be tested manually in the browser.
 
 ## Accessibility
 
-`prefers-reduced-motion` should disable or reduce the most intense effects (heat shimmer,
-god rays, burst bloom). Not yet implemented — track in backlog.
+The project follows `prefers-reduced-motion` at init and exposes
+`setReducedMotion(bool)` for manual override.
+
+Reduced motion targets perceptual intensity instead of only raw speed. The
+current policy:
+
+- Caps overall speed to 2x.
+- Sets head wave amplitude to 0 while the preference is active.
+- Softens speed entrainment amplitude.
+- Caps visible scan phase lock and shortens scanline boot sweep timing.
+- Silences glitch triggers.
+
+Cluster identity, squad identity, and the underlying natural motion branch stay
+intact so the scene still reads coherently.

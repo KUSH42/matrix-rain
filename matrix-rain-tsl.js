@@ -484,6 +484,10 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
       const thetaWave  = aSpawnThetaAttr.mul(Math.PI * 2).sub(Math.PI);  // [0,1] → [−π,π]
       const wavePhase  = thetaWave.mul(uWaveCrests).add(uTime.mul(uWaveSpeed));
       const waveOffset = sin(wavePhase).mul(uWaveAmt.mul(4.0));
+      // Scan phase lock owns the visible cycle during boot/alignment. Keep the
+      // hidden natural branch alive, but attenuate the head-wave positional cue
+      // so the sweep reads as one coherent shared motion instead of two peers.
+      const effectiveWaveOffset = waveOffset.mul(float(1.0).sub(uScanSyncAmt));
 
       // Cluster speed bias — applied here so setClusterSpeedRange() takes effect without a rebuild.
       // uClusterSpeedRange ∈ [0, 1]; aClusterSpeed ∈ [−1, 1] → speed multiplier ∈ [0.7, 1.3] at range=0.30.
@@ -563,7 +567,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         const isVertLockHead = isLocked
           .and(dist.greaterThanEqual(float(-0.5)))
           .and(dist.lessThan(float(0.5)));
-        const lockedCellY = select(isVertLockHead, aLockStateAttr.x, cellY.add(waveOffset));
+        const lockedCellY = select(isVertLockHead, aLockStateAttr.x, cellY.add(effectiveWaveOffset));
         vMsgMeta.y.assign(lockedCellY);
         const colCenter   = vec3(aWX, lockedCellY, wz).toVar();
         const toTarget    = vec2(aWX.negate(), float(-2).sub(wz));
