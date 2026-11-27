@@ -1,0 +1,494 @@
+# SPEC — Message Reveal v3 ("writer columns")
+
+**Status**: Draft (not approved; review paused after pass 3 by owner request, see `HANDOVER-message-reveal-v3.md`)
+**Date**: 2026-11-27
+**Supersedes**: `SPEC-rain-message-reveal.md`, `SPEC-message-reveal-reference.md`,
+`SPEC-message-reveal-improvements.md`. Earlier history: `SPEC-text-reveal.md`,
+`SPEC-message-reveal.md`.
+
+## Owner decisions (2026-11-27)
+
+| ID | Question | Decision |
+|---|---|---|
+| D1 | Letter form | Both: `letterForm: 'glyph'` (one letter glyph per cell) and `'dot'` (dot-matrix of rain cells). Default `'glyph'`. |
+| D2 | Anchor | Both: `anchor: 'world'` (default) and `'camera'`. |
+| D3 | CJK text | Delegated. Decision: glyph form draws letters into a canvas letter atlas at show time (§3.7), so any script that the browser font renders works. Dot form uses a built-in 5×7 font for ASCII and a 12×12 canvas raster for other characters. |
+| D4 | Where writer columns live | Delegated. Decision: a block appended after the rain columns in the existing instanced geometry, in place of the ring reserve pool. |
+
+---
+
+## 1. Intent
+
+The rain writes the text. Columns fall in as ordinary rain. As a head passes a letter
+position, it leaves that cell lit: the letter cell scrambles, settles into the letter, glows,
+and holds while rain keeps falling through and below it. Later a second head falls down the
+same lane and washes the letter back into rain. There is no overlay: letter cells are rain
+cells in the same scene, with the same material, depth, and post-processing.
+
+## 2. Problems with the current implementation
+
+| # | Problem | Evidence |
+|---|---|---|
+| P1 | Latin text does not resolve on katakana charsets (default `matrixcode`); CJK resolves on none. | `charToGlyphIdx` returns `-1` (`matrix-rain-glyphs.js:198`). |
+| P2 | Reserve letters teleport: `aYOff` is rewritten so the head sits on the slot now, and the whole column jumps. | `_yOffForHead`, `matrix-rain-webgpu.js:764` |
+| P3 | Other letters snap up to 18 cells (≈3.5 world units ≈22 % of `uWorldH`) when the lock pins `headY`. | `tolMultMax = 18`, `matrix-rain-webgpu.js:1908` |
+| P4 | JS head prediction ignores parts of motion stack layers 3–4 (cluster speed bias, breathing, burst, zone, entrainment) and all of layers 5, 7, 8, and 9, so lock timing and position are wrong. | `_headYjs`, `matrix-rain-webgpu.js:1551` |
+| P5 | Letter size and spacing follow random column depths; the slot width follows a canvas font, not the cell size. | 7 matcher commits on 2026-04-05 (`b74120c` … `9f49ad6`) |
+| P6 | Reserves sit on a full ring, so few serve the view; long messages call `rebuildGeom()` at show time. | `matrix-rain-geometry.js:282`, `matrix-rain-webgpu.js:1931` |
+| P7 | Random columns at different depths drift apart and reorder under orbit or flythrough. | `trackCamera` tracks camera Y only |
+| P8 | Each lock rewrites 120 rows of the per-cell `aLockState` and uploads the whole attribute (≈1.1 MB at 600 × 120). | `_writeLockRows`, `matrix-rain-webgpu.js:1304` |
+| P9 | Dead options: the demo passes `spawnChance`, which nothing reads; `showMessage` returns nothing. | `matrix-3d.html:1965`, `matrix-rain-webgpu.js:2930` |
+
+Root cause of P2–P7: the design searches for random 3D columns that line up with a 2D text
+grid. This spec places and times the columns instead.
+
+---
+
+## 3. Design
+
+### 3.1 Terms
+
+| Term | Meaning |
+|---|---|
+| writer column | A column in the writer block, placed and timed by the message system. |
+| lane | A writer column's horizontal position on the message plane. |
+| write head | The head that falls down a lane and latches its letter cells. |
+| erase head | A second head that falls down the same lane later and unlatches them. |
+| latched cell | A cell that the write head has passed and the erase head has not. |
+| head column | The writer column that draws the write and erase heads of a lane. |
+| latch-only column | A writer column that draws only its latched cell, timed to another column's head (§3.4.3). |
+| message clock | `uniforms.uTime.value`. All message times use it, so `setFrozen` freezes messages with the shader; on unfreeze the message clock jumps with the shader clock. |
+| row unit | One writer row step, `rs · scale` world units. Writer trail distances use it. |
+
+### 3.2 Writer block
+
+- `matrix-rain-geometry.js` builds `nCols + msgCapacity` columns of `nRows` cells. Columns
+  `[0, nCols)` are rain; columns `[nCols, nCols + msgCapacity)` are the writer block, and
+  `uMsgStart = nCols`. This replaces the ring reserve pool, which sat inside `nCols`.
+- `msgCapacity`: `initMatrixRain` option and `setMessageCapacity(n)`, default 128, clamped to
+  16–256, independent of `nCols`. It replaces the `_geomParams.spawnReserves` field.
+- Every site that derives `nRows` as instance count ÷ `nCols` uses `N_ROWS` from
+  `matrix-rain-geometry.js` instead. The surviving site is `CameraController.updateFrustumCull`
+  (`matrix-rain-geometry.js:586`); the others are in code this change deletes.
+- The writer branch reads no `aColA`, `aColB`, or cluster attribute; the geometry fills them
+  with zeros for writer columns. Writer alpha is 1 and writer trail comes from texel C (§3.5).
+- `showMessage` never calls `rebuildGeom()`. `setMessageCapacity(n)` rebuilds the geometry
+  and the column data texture (§3.5); it is a no-op with `console.warn` while a message is
+  active.
+- Other `rebuildGeom()` calls (for example `setColumnCount`) keep an active message: the
+  rebuild sets `uMsgStart` to the new `nCols`, and the column data texture is unchanged.
+
+### 3.3 Message plane and anchor
+
+- The message plane is vertical (rain falls along world Y). `fwdXZ` is the camera forward
+  vector projected on XZ and normalized; `right` is the camera right vector projected on XZ
+  and normalized.
+- Plane origin: `origin.xz = camPos.xz + fwdXZ · msgDepth`; `origin.y` is the block centre
+  height `y(yFrac)` (below). `msgDepth` (default 5.0) is the horizontal distance from the
+  camera, past the near-fade range (`camDist3D` 1.5–3.5, `matrix-rain-tsl.js`).
+- Screen-to-plane mapping at the screen's horizontal centre, with camera pitch `φ` (clamped
+  to ±(90° − fov/2 − 5°)) and screen Y fraction `v` (0 = top):
+  `y(v) = camPos.y + msgDepth · tan(φ + atan((1 − 2v) · tan(fov/2)))`.
+  Visible plane height `H = y(0) − y(1)`.
+- Letter size uses the pitch-free height `H0 = 2 · msgDepth · tan(fov/2)` and width
+  `W0 = H0 · aspect`. The visible plane width at screen row angle `α` is
+  `W0 · cos α / cos(φ + α)`. `Wfit` is the smallest of these values at the block's top and
+  bottom rows. Horizontal fit and `xFrac` use `Wfit`. The `xFrac` mapping is exact only at
+  `φ = 0`.
+- `anchor: 'world'` (default): the plane stays fixed after show time. Orbiting shows the
+  text in perspective; letter order and spacing on the plane do not change.
+- `anchor: 'camera'`: the tick recomputes `origin` and `right` from the current camera every
+  frame. All per-column data is plane-local, so the column data texture does not change.
+- Writer quads lie in the message plane (they face along `−fwdXZ` at the time `right` was
+  last computed). They have no yaw clamp, facing jitter, or Z rotation.
+
+### 3.4 Layout
+
+All layout runs in the pure module `matrix-rain-message.js` (no Three.js import, no DOM), so
+unit tests cover it. Inputs: lines, `letterForm`, `layout`, `letterHeight`, `xFrac`, `yFrac`,
+`lineSpacing`, camera FOV, aspect, and pitch, `msgDepth`, `uCellW`, `uCellH`, `nRows`, and the
+canvas data: per-character advances and `pxCellH` from `buildLetterAtlas` (§3.7), and 12×12
+dot bitmaps from `rasterDots(chars)`. Both canvas helpers live in `matrix-rain-webgpu.js`;
+tests pass synthetic canvas data.
+
+Reference quad height `qH = uCellH · 2.2`; row step `rs = uCellH · 1.85`; both times the cell
+scale `s` (these match `sY` and `cellStep` in `matrix-rain-tsl.js`, without jitter).
+
+Lines whose first strong character is right-to-left (U+0590–U+06FF) are reversed before
+layout, for every `charSet`. This replaces the `_activeCharSet` check in
+`_normalizeMessageLineForDisplay`.
+
+The block centre is at screen `(xFrac, yFrac)`: plane X offset `(xFrac − 0.5) · Wfit`, plane Y
+`y(yFrac)`. Default `xFrac` 0.5, `yFrac` 0.5.
+
+#### 3.4.1 Glyph form
+
+- One latched cell per non-space character. Scale `s = letterHeight · H0 / qH`.
+  Default `letterHeight = 0.08` gives `s ≈ 1.88` at the default FOV 45° and depth 5.
+- Grid pitch `p = maxAdvance · s · qH / pxCellH`, where `maxAdvance` is the largest canvas
+  advance among the message characters and `pxCellH` the atlas cell height (§3.7). All lines
+  share one grid; each line starts at an integer grid offset that centres it within half a
+  pitch.
+- Line pitch `lineSpacing · s · rs`. `lineSpacing` is a whole number of rows (default 2;
+  other values round to the nearest integer ≥ 1), so lower letters sit on the head column's
+  row grid.
+
+#### 3.4.2 Dot form
+
+- Each character becomes a `cols × rows` bitmap. If every character is ASCII 32–126, all use
+  the built-in 5×7 font (`matrix-rain-dotfont.js`); otherwise all use a 12×12 canvas raster
+  thresholded at 35 % coverage.
+- Each bitmap column is a lane; a 1-lane gap follows each character. Lanes with no lit dot
+  get no writer column.
+- Scale `s = letterHeight · H0 / (rows · rs)`. Default `letterHeight = 0.25` gives `s ≈ 1.0`
+  with the 5×7 font at FOV 45° and depth 5, so dots look like ordinary rain cells.
+- Lane pitch `dotPitch · s · rs`. `dotPitch` is an internal constant in
+  `matrix-rain-message.js`, value 1.0 (visual tuning item, §8).
+- Line gap: 2 rows. Lines share one lane grid as in §3.4.1.
+- Latched dot cells show rain-atlas glyphs that change at `dotMutateHz` (default 2 Hz).
+
+#### 3.4.3 Shared lanes
+
+Two letter cells in the same lane (multi-line text, or `layout: 'vertical'`) share one write
+head and one erase head:
+
+- Each lane takes `order_i` and `speed_i` (§3.8) from its topmost character.
+- Dot form: one head column per lane; its row mask covers all lines. Mask capacity is 24
+  rows: 2 lines of the 5×7 font (16 rows) or 1 line of the 12×12 raster (12 rows).
+- Glyph form: the topmost letter of a lane is the head column. Each lower letter in the lane
+  is a latch-only column whose `tWrite` and `tErase` equal the head passage time at its row.
+  The head column draws its trail cells over lower letters unchanged; with additive blending,
+  a passing head brightens the letter it latches or erases.
+- `layout: 'vertical'` is glyph form with every letter in one lane at row pitch, centred at
+  `xFrac`. This replaces `showVerticalMessage`.
+
+#### 3.4.4 Fit and limits
+
+- A block wider than `0.9 · Wfit` or taller than `0.9 · H` scales `s` down until it fits.
+  `s` never goes below `sMin = H / (nRows · rs)` (≈0.23 at defaults), so the row grid spans
+  the visible plane.
+- Content that does not fit is dropped with one `console.warn` per message: characters past
+  `0.9 · Wfit` at `sMin`, lines past `0.9 · H` at `sMin` (from the bottom), characters past
+  `msgCapacity` writer columns (cut at the last whole character), and dot-form lines past the
+  24-row mask.
+- A block that extends past `[y(1), y(0)]` is moved inside by shifting every `topY`;
+  `origin.y` stays `y(yFrac)`.
+
+### 3.5 Column data
+
+`uMsgColTex`: an RGBA float `DataTexture` of `3 × msgCapacity` texels (width 3, height
+`msgCapacity`), nearest filtering, read with `textureLoad` at `(k, colIdx − uMsgStart)`. A
+texture avoids per-instance dynamic `uniformArray` indexing and uniform-count limits on the
+WebGL2 backend. `initMatrixRain` and `setMessageCapacity` allocate it at full size. JS writes
+it only at show time and on `clearMessage()`.
+
+Writer cells use `uMsgCellW` and `uMsgCellH`, which JS copies from `uCellW` and `uCellH` at
+show time, so `setCellSize` during a message does not move the row grid away from the
+schedule.
+
+| texel | x | y | z | w |
+|---|---|---|---|---|
+| A (k=0) | `laneX` (plane-local) | `topY` (plane-local Y of mask row 0) | `mask` (bits, ≤ 24) | `glyph` (letter atlas index; −1 = dot form) |
+| B (k=1) | `tWrite` (write head at mask row 0) | `tErase` (erase head at mask row 0) | `speed` (world units/s) | `scale` |
+| C (k=2) | `flags` (bit 0 = latch-only, bit 1 = column not used by this message) | `colSeed` | `r0` (grid row of mask row 0) | `trail` = `trailMin + hash(colSeed, 2) · (trailMax − trailMin)` |
+
+Writer columns that the message does not use have flag bit 1 set.
+
+### 3.6 Shader behaviour
+
+Every column with `colIdx ≥ uMsgStart` takes the writer branch. The branch culls the cell
+when `uMsgActive = 0` or flag bit 1 is set. Ordinary columns are unchanged except for the
+backdrop dim (§3.10).
+
+**Vertex (writer columns)**
+
+- Lane position: `worldXZ = uMsgOrigin.xz + uMsgRight.xz · laneX`.
+- Row grid: `cellY(r) = uMsgOrigin.y + topY + (r0 − r) · rs · scale`; mask row `k` is grid
+  row `r = r0 + k`. The layout sets `r0` to the smallest value that puts grid row 0 at or
+  above `y(0)`. No row jitter, spacing jitter, or scale jitter.
+- Heads: `writeY(t) = uMsgOrigin.y + topY + (tWrite − t) · speed`, and the same with
+  `tErase` for `eraseY(t)`. Both are linear in `t`.
+- Trail distance `dist`: the smaller of the two head distances that are ≥ −0.5 (as the rain
+  cull, `matrix-rain-tsl.js:557`), in row units. An unlatched cell is culled when neither head
+  distance qualifies or `dist > trailRows(trail)` (§3.8).
+  Latched cells skip the trail-window cull and the fragment trail discards
+  (`matrix-rain-tsl.js:716`, `:724–726`).
+- Latch: mask row `k` is latched when `mask` bit `k` is set and
+  `tWrite + k·rs·scale/speed ≤ t < tErase + k·rs·scale/speed`.
+- Latch-only columns draw only latched cells.
+- Writer columns bypass: boot cascade, density, frustum flag, spawn wave, sector and height
+  masks, reverse, speed modulation (breathing, burst, zone, entrainment, `uSpeedMul`), scan
+  phase lock, head wave and category-C transforms, sway, shimmer, gravity, spiral, Z rotation,
+  drip, head overshoot, perspective skew, Morse, and end-of-life freeze, fade, and flash.
+- Reduced motion does not change `writeSpeed`; the default 4.0 is inside the rain speed range.
+- Varying `vMsgCell` (replaces `vLockState`): `(latched, glyphIdx, latchAge, form)`, with
+  `form` 0 = rain cell, 1 = glyph-form writer cell, 2 = dot-form writer cell.
+  `glyphIdx` is the letter atlas index for glyph form; for dot form the vertex shader sets it
+  to the rain-atlas index `hash(colSeed, k, floor(t · uMsgDotHz))`.
+
+**Fragment (writer cells)**
+
+- Not latched: ordinary rain glyph and trail brightness from `dist`.
+- Latched: colour and alpha use head values (`dist = 0`, trail factor 1, head colour), times
+  `uMsgBoost`, with the existing 1.5× flare decaying over 1 s from latch.
+- Latched, glyph form: for `latchAge < uMsgSettleTime` the cell shows the mutating rain
+  glyph; after that it samples `uMsgAtlas` and uses its alpha as coverage, and it skips POM,
+  glyph chromatic aberration, edge glow, and normal mapping (these sample the rain atlas).
+- Latched, dot form: rain-atlas glyph `glyphIdx` with the ordinary rain glyph passes.
+- Latched cells skip hue drift, glyph spin, inversion, and glyph flash.
+- When the erase head passes, the cell becomes that head's trail, so the letter turns back
+  into rain without a separate fade.
+- All writer cells multiply alpha by `1 − uMsgFade` (§3.9).
+- `uMsgTrailBoost` and `uMsgTrailDecay` keep their meaning, applied to writer trails.
+
+**One formula, two copies.** `matrix-rain-message.js` owns the head, row, and latch formulas
+(`writerHeadY`, `writerCellY`, `latchWindow`). The TSL copy in `matrix-rain-tsl.js` cannot
+import JS at shader run time. Each copy cites the other by name. Node tests cover the JS copy;
+the browser check AC-3 covers the TSL copy.
+
+### 3.7 Letter atlas
+
+- At show time `buildLetterAtlas(chars, font)` draws the unique characters of the message
+  into a canvas grid: white glyph on transparent. Cell height `pxCellH = 128` px, width
+  `round(128 · uCellW / uCellH)` px, so the cell matches the quad aspect. Font default
+  `bold 96px monospace`, option `font`.
+- Texture: `CanvasTexture`, linear filtering, mipmaps. `uMsgAtlas` hot-swaps `.value`
+  (same pattern as `phosphorPrevTex`); a 1×1 transparent texture is bound while idle.
+  `uMsgAtlasGrid` holds the grid size. The previous atlas texture is disposed on swap.
+- The letter atlas is independent of `charSet`. Dot form does not use it.
+
+### 3.8 Schedule
+
+`matrix-rain-message.js` computes all times once at show time (`t0` = message clock now):
+
+- `order_i ∈ [0, 1]` from `cascade`, using the letter centre `u` normalized over the block:
+  `'left'` u, `'right'` 1 − u, `'center-out'` |u − 0.5| · 2, `'random'` and `'rain'`
+  `hash(seed, i)`. Dot form lanes take their character's order plus
+  `0.15 · hash(seed, lane) / revealDuration`, clamped to [0, 1].
+- `speed_i = writeSpeed`, except `'rain'`: `writeSpeed · (0.8 + 0.4 · hash(seed, i, 1))`.
+- `fall_i = (y(0) − (origin.y + topY_i)) / speed_i`: time for the write head to fall from the
+  visible plane top to mask row 0.
+- `tWrite_i = t0 + fall_i + order_i · revealDuration`. A head with order 0 enters the view at
+  `t0`.
+- `tHold` = the latest latch time of any cell, including row offsets `k·rs·scale_i/speed_i`.
+  `onHold` fires at `tHold`.
+- `tErase_i = tHold + holdDuration + order'_i · releaseSpread`, with `order'` from
+  `exitCascade`.
+- `trailRows(trail) = min(4.42 / trail, 1.2 · nRows)`, the same bound as the rain
+  trail-window cull (`matrix-rain-tsl.js:556`; each copy cites the other).
+- `tEnd = max_i (tErase_i + (topY_i − (y(1) − origin.y) + trailRows(trail_i) · rs · scale_i) / speed_i)`:
+  the time the last erase trail end passes `y(1)`.
+
+Defaults: `writeSpeed` 4.0, `revealDuration` 2.0, `holdDuration` 4.0, `releaseSpread` 0.6,
+`cascade` `'left'`, `exitCascade` `'random'`.
+
+### 3.9 State machine (JS)
+
+`idle → writing → holding → erasing → idle`. Transitions compare the message clock with
+`tHold`, `tHold + holdDuration`, and `tEnd`; the tick does no per-column work. Per-frame
+message work: the camera-anchor plane update (camera anchor only), the `uMsgFade` ramp
+(`exit: 'fade'` only), and the backdrop rectangle (§3.10).
+
+- `clearMessage({ exit, fadeDuration })` from `writing` or `holding` moves to `erasing`
+  (from `erasing` it only rewrites times; from `idle` it does nothing):
+  - `exit: 'rain'` (default): a column whose write head has not entered the view
+    (`tWrite_i − fall_i > now`) gets flag bit 1 (unused). Every other column gets
+    `tErase_i = max(tWrite_i, min(tErase_i, now + fall_i + order'_i · 0.3))`, so its erase
+    head enters from `y(0)` like the write head. `tEnd` is recomputed as in §3.8 over the used
+    columns only.
+  - `exit: 'fade'` ramps `uMsgFade` 0 → 1 over `fadeDuration` (default 0.8 s);
+    `tEnd = now + fadeDuration`.
+  - Both rewrite `uMsgColTex` once. At `idle`, `uMsgFade` returns to 0.
+- `exitGlitch: true` calls `_doGlitch(0.8, 0.3)` (today's defaults) on every entry to
+  `erasing`.
+- Callbacks: `onHold` fires once, only if the clock reaches `tHold` before a clear.
+  `onComplete` fires once when the message ends: at `idle` by its schedule or by
+  `clearMessage`, or when a new `showMessage` replaces it.
+- The queue advances only on the transition to `idle`, never on a replacement.
+- A new `showMessage` while active replaces the message: the old one ends at once
+  (`uMsgActive` stays 1, `uMsgColTex` is rewritten), and `uMsgFade` returns to 0 with any fade
+  ramp cancelled. `queueMessage` waits for `idle`.
+- `destroy()` ends the message without callbacks, drops the queue, and disposes the letter
+  atlas and column data textures.
+
+### 3.10 Backdrop dim
+
+The tick projects the four plane corners of the text block and writes `uMsgRect` (screen UV
+min/max) and `uMsgPlaneDist` (view depth of the plane at the block centre). For ordinary rain
+cells, `rectMask` is 1 inside the rectangle and falls linearly to 0 over a 0.03 UV feather
+outside it. A cell whose view depth (camera-space −z) exceeds `uMsgPlaneDist` multiplies its
+brightness by `1 − uMsgActive · (1 − uMsgFade) · uMsgDim · rectMask`. When any block corner
+is behind the camera (clip w ≤ 0), the tick writes `uMsgDim = 0` for that frame. Default `dimBackdrop = 0.6`. Cells in front of the
+plane are not dimmed. This replaces the `Discard()` band suppression.
+
+### 3.11 New uniforms
+
+| Uniform | Default | Note |
+|---|---|---|
+| `uMsgActive` | 0 | 1 while a message is not `idle` |
+| `uMsgStart` | `nCols` | first writer column index |
+| `uMsgColTex` | zero texture, 3 × `msgCapacity` | column data (§3.5) |
+| `uMsgCellW`, `uMsgCellH` | 0.12, 0.08 | show-time cell size (§3.5) |
+| `uMsgOrigin` | (0, 0, 0) | plane origin |
+| `uMsgRight` | (1, 0, 0) | plane right vector |
+| `uMsgAtlas` | 1×1 transparent texture | letter atlas (§3.7) |
+| `uMsgAtlasGrid` | (1, 1) | letter atlas grid columns, rows |
+| `uMsgSettleTime` | 0.25 | s |
+| `uMsgDotHz` | 2.0 | from `dotMutateHz` |
+| `uMsgFade` | 0 | `exit: 'fade'` ramp |
+| `uMsgRect` | (0, 0, 0, 0) | backdrop rectangle, screen UV |
+| `uMsgPlaneDist` | 0 | view depth of the plane |
+| `uMsgDim` | 0.6 | from `dimBackdrop` |
+
+`uMsgBoost`, `uMsgTrailBoost`, and `uMsgTrailDecay` keep their current defaults.
+
+### 3.12 Motion stack
+
+Writer columns are layer 10 (hard override) for their whole life, not only after a lock.
+`CLAUDE.md` "Motion stack" changes "message lock" to "message writer columns" and states
+that writer columns skip layers 2–9. Layer 2 drops "message reserve conditions".
+
+---
+
+## 4. API
+
+```js
+const cancel = handle.showMessage(textOrLines, {
+  letterForm:     'glyph',      // 'glyph' | 'dot'
+  layout:         'horizontal', // 'horizontal' | 'vertical'
+  anchor:         'world',      // 'world' | 'camera'
+  xFrac:          0.5,          // block centre, screen UV (0 = left)
+  yFrac:          0.5,          // block centre, screen UV (0 = top)
+  letterHeight:   undefined,    // fraction of screen height; default 0.08 glyph, 0.25 dot
+  lineSpacing:    2,            // whole rows between line tops (glyph); dot uses a 2-row gap
+  msgDepth:       5.0,          // horizontal world units in front of the camera
+  font:           'bold 96px monospace', // glyph form letter atlas font
+  cascade:        'left',       // 'left' | 'right' | 'center-out' | 'random' | 'rain'
+  exitCascade:    'random',
+  revealDuration: 2.0,          // s
+  holdDuration:   4.0,          // s
+  releaseSpread:  0.6,          // s
+  writeSpeed:     4.0,          // world units/s
+  settleTime:     0.25,         // s, glyph form scramble before settle
+  dotMutateHz:    2.0,          // dot form glyph change rate
+  boost:          2.0,
+  dimBackdrop:    0.6,
+  exitGlitch:     false,
+  seed:           undefined,    // number; default random per call
+  onHold, onComplete,
+}); // returns cancel(): clearMessage({ exit: 'rain' }) if this message is still active
+
+handle.clearMessage({ exit: 'rain' | 'fade', fadeDuration });
+handle.queueMessage(textOrLines, opts);
+handle.clearQueue();
+handle.setMessageCapacity(n);       // rebuilds geometry; no-op + warn while active
+handle.setMsgTrailBoost(boost, decay);
+```
+
+**Removed** (no compatibility layer; the callers are `matrix-3d.html` and the slogan cycles in
+`matrix-rain-webgpu.js`, which this change updates): `showVerticalMessage`,
+`setMessageReserves`, `setMsgBandSuppress`, `setMsgSettleSharpness`, `setSettleSetBlend`,
+`setMsgFadeSpread`, and the `showMessage` options `tolMultMin`, `tolMultMax`, `tolMinScale`,
+`spawnChance`, `trackCamera`, `freezeTrailDuration`, `fadeSpread`, `fadeDir`, `fadeDuration`,
+`exitGlitchIntensity`, `exitGlitchDuration`.
+
+**Changed**: `cascadeDir` is renamed `cascade`; `lineSpacing` changes unit from screen UV
+(default 0.12) to whole rows (default 2); the geometry option `spawnReserves` becomes
+`msgCapacity`.
+
+## 5. Code and callers changed
+
+| Location | Change |
+|---|---|
+| `matrix-rain-message.js` (new) | Layout, lanes, schedule, mask packing, formula owners. Pure JS. |
+| `matrix-rain-dotfont.js` (new) | 5×7 ASCII 32–126 bitmap table. |
+| `matrix-rain-geometry.js` | Appended writer block replaces ring reserves, `reserveOrigYOff`, `_reservePool`; remove `aLockState` and `aFreezeUntil`. |
+| `matrix-rain-tsl.js` | New uniforms (§3.11); writer branch; remove lock path, band suppression, the dead stub `_removedBuildMsgColumnMaterial`, and uniforms `uMsgRevealProgress`, `uMsgRevealY`, `uMsgRevealBand`, `uMsgRevealActive`, `uMsgXMin`, `uMsgXMax`, `uMsgBandSuppress`, `uMsgSettleSharpness`, `uSettleSetBlend`, `uMsgFadeStart`, `uMsgFadeDuration`, `uMsgFading`. |
+| `matrix-rain-webgpu.js` | New `_doShowMessage`, letter atlas, plane update, backdrop rect, state machine, `rasterDots`; `N_ROWS` at the surviving `nRows` site (§3.2). Remove the message tick block, `_assignOrderedLineSlots`, `_slotCanUseColumnScreenX`, `_neighborAssignedBounds`, `_claimReserve`, `_releaseReserve`, `_projectVisibleColumnsAtWorldY`, `_yOffForHead`, `_writeLockRows`, `_writeFreezeUntilRows`, `_clearAllLocks`, and `_headYjs` if no other caller remains. |
+| `matrix-rain-webgpu.js` slogan cycles (`:1840–1885`) | Call `queueMessage` for the next slogan 1.5 s after `onComplete`, instead of a fixed `rv + hd + fd + 1.5` period; drop removed options. |
+| `matrix-3d.html` | Message panel: form and anchor selects, letter height, cascade, exit cascade, with snapshot keys `msgForm`, `msgAnchor`, `msgLetterHeight`, `msgCascade`, `msgExitCascade`. Remove the tolerance, spawn, band-suppress, settle-sharpness, and Fade (`ctl-msg-fade`) controls and their snapshot keys (`msgBandSuppress`, `msgSettle`, `msgSpawn`, `msgTolMultMin`, `msgTolMultMax`, `msgTolScale`, `msgFade`). `_getMsgOpts()` returns only §4 options. The show handler (`:1962–1971`) passes only §4 options; the snapshot restore (`:2681–2682`) drops the removed setters. |
+| `matrix-rain-webgpu.js` `rebuildGeom` (`:1606–1615`) | Remove the `aLockState`/`aFreezeUntil` re-attach and the message clear at `:1620`; set `uMsgStart`. |
+| `tests/matrix-rain-message.test.js` (new) | T1 tests (AC-11). |
+| `tests/matrix-rain-tsl.test.js:118–120` | Replace removed-uniform default tests with §3.11 defaults. |
+| `tests/cluster-geometry.test.js` | Replace `spawnReserves` reserve tests with writer block tests (indices, count, zero attributes). |
+| `CLAUDE.md`, `PROGRESS.md` | API table, uniform table, motion stack, file structure. |
+| Superseded specs | Add a "Superseded by SPEC-message-reveal-v3" line under each status. |
+
+## 6. Acceptance criteria
+
+| ID | Criterion | Verification |
+|---|---|---|
+| AC-1 | Glyph form shows the correct Latin letters on `matrixcode`, `matrix1999`, `latin`, and `ascii`. | Browser screenshot per charset, message `WAKE UP NEO`. |
+| AC-2 | `为人民服务` renders correctly in glyph form and as 12×12 dots in dot form. | Browser screenshot. |
+| AC-3 | No writer head jumps: `writerHeadY` is linear and continuous in `t`; on screen, the drawn head cell advances by at most one row per frame and never moves up. | Unit test on `writerHeadY`; browser frame capture of 3 columns over the reveal and over a `clearMessage({ exit: 'rain' })`. |
+| AC-4 | Letter cells sit on a constant pitch on the plane; lines align to one lane grid. | Unit tests on layout output; screenshot at rest. |
+| AC-5 | Each lane's mask row 0 latches inside `[t0 + fall_i, t0 + fall_i + revealDuration]`; `onHold` fires within one frame of `tHold`; `onComplete` within one frame of `tEnd`. | Unit tests on the schedule; browser console timestamps. |
+| AC-6 | After a 30° azimuthal orbit (about world Y, pitch unchanged) during hold: world anchor keeps letter order and plane spacing; camera anchor moves letter screen positions by ≤ 1 px. | Browser screenshots before and after orbit. |
+| AC-7 | `showMessage` never calls `rebuildGeom()`. | Code search on the show path; browser counter. |
+| AC-8 | No per-cell attribute write or upload for messages; `uMsgColTex` writes only at show and clear. | Code search: no `needsUpdate` in message code except the two textures. |
+| AC-9 | With head wave, speed entrainment, scan phase lock, gravity, spiral, and shimmer at maximum, writer columns keep their lanes and timing. | Browser check. |
+| AC-10 | No reference to removed names (§4, §5) remains in `*.js`, `*.html`, `tests/`, or `CLAUDE.md`. `fadeDuration` as a `clearMessage` option is allowed. | `rg` for each removed name. |
+| AC-11 | Full suite passes; new tests cover layout, lanes, schedule, mask packing, fit limits, and the dot font table (95 entries, 7 rows, 5 bits). | `npm test`. |
+| AC-12 | Forced WebGL2 backend renders both forms. | Browser check with WebGPU disabled. |
+| AC-13 | Docs updated per §5. | Review of `CLAUDE.md` and `PROGRESS.md` diff. |
+
+## 7. Execution plan
+
+Baseline before T1: run `npm test` and record the result here.
+
+| ID | Task | Criteria | Depends | Verification | State |
+|---|---|---|---|---|---|
+| T1 | `matrix-rain-message.js` + `matrix-rain-dotfont.js` with tests | AC-3, AC-4, AC-5, AC-11 | — | `npx vitest run tests/matrix-rain-message.test.js` | pending |
+| T2 | Appended writer block in geometry, `N_ROWS` in `updateFrustumCull`; remove ring reserves and lock attributes; update `tests/cluster-geometry.test.js` | AC-11 | — | `npm test` | pending |
+| T3 | TSL uniforms, column data texture, vertex writer branch | AC-3, AC-9 | T1, T2 | Browser: writer heads fall in lanes | pending |
+| T4 | TSL fragment: latch, letter atlas, dot glyphs, erase, fade, backdrop | AC-1, AC-2 | T3 | Browser screenshots | pending |
+| T5 | `matrix-rain-webgpu.js`: show/clear/queue, atlas build, plane, state machine, slogan cycles; remove old code | AC-5, AC-6, AC-7, AC-8 | T1–T4 | Browser + `rg` | pending |
+| T6 | Demo panel, settings snapshot, `_getMsgOpts` | — | T5 | `rg`; manual demo run | pending |
+| T7 | Browser verification on WebGPU and WebGL2 | AC-1, AC-2, AC-3, AC-6, AC-9, AC-12 | T6 | Screenshots stored under `memory/` or linked here | pending |
+| T8 | Docs and superseded-spec notes | AC-10, AC-13 | T7 | Diff review | pending |
+
+## 8. Risks and unverified items
+
+- **Unverified**: `textureLoad` on a float `DataTexture` in the vertex stage on the WebGL2
+  backend. Fallback: a half-float texture with times stored relative to `t0`. Half-float holds
+  integers exactly only up to 2048, so the fallback splits `mask` into two 12-bit halves in a
+  fourth texel.
+- **Unverified**: canvas letter atlas sharpness at `letterHeight` above 0.15 with linear
+  filtering; an SDF bake is the fallback if edges look soft.
+- **Visual tuning**: quad width (`uCellW · 2.2 · s` = 0.264 s) is larger than the lane pitch
+  in both forms: dot form 0.148 s (`dotPitch` 1.0, 1.8×) and glyph form about 0.079 s at the
+  default font (3.3×). Rain glyphs on unlatched cells of adjacent lanes overlap during write
+  and erase passes. Tune `dotPitch` and judge the glyph-form passes in T7.
+- **Cost**: the writer block adds `msgCapacity · nRows` instances (15,360 at defaults, +21 %
+  vertex invocations at `nCols` 600); idle writer cells cull at the first branch. Measure
+  frame time before and after T3.
+- The trail-window cull now takes the minimum of two head distances; check that the
+  `maxVisible` bound still culls rows outside both trails.
+
+## 9. Reviewer file list
+
+`specs/SPEC-message-reveal-v3.md`, `matrix-rain-webgpu.js` (message state, `_doShowMessage`,
+slogan cycles, `rebuildGeom`, handle message methods, tick message block),
+`matrix-rain-tsl.js` (uniforms, vertex lock and placement path, fragment lock and POM path),
+`matrix-rain-geometry.js` (reserve block, attribute layout), `matrix-rain-glyphs.js`
+(`charToGlyphIdx`), `matrix-3d.html` (message panel, settings snapshot, `_getMsgOpts`),
+`tests/cluster-geometry.test.js`, `tests/matrix-rain-tsl.test.js`, `CLAUDE.md` (motion stack,
+API, uniforms, accessibility).
+
+## 10. Review log
+
+| Pass | HIGH | MEDIUM | LOW | Trend | Lines after fix |
+|---|---|---|---|---|---|
+| 1 | 7 | 20 | 7 | first pass | 440 |
+| 2 | 7 | 8 | 6 | 34 → 21, falling |
+| 3 | 5 | 14 | 9 | 21 → 28, rising; reader read more files (coverage) | 487 | 463 |
+
+Pass 1 rejected findings: none. Pre-existing, not blocking: `CLAUDE.md` uniform table lists
+`uMsgCascadeMode`, `uMsgCenter`, `uMsgWorldXMin/Max`, which `makeUniforms()` does not define.
+Passes 2–3 rejected findings: none. Pre-existing, not blocking: `CLAUDE.md` gives the
+`speedRange` default as `[1.2, 8.0]` (code: `[0.8, 4.0]`, `matrix-rain-webgpu.js:145–146`) and
+says `setSpeedRange`/`setTrailRange` rebuild geometry (code updates attributes in place,
+`:2220–2247`).
+
+Loop state: 3 of 10 initial passes used. The owner stopped the loop after pass 3 fixes on
+2026-11-27. Pass 3 fixes have not been reviewed. The next pass is pass 4, a full pass.
