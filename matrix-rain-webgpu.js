@@ -52,8 +52,8 @@ import {
   resolveAtlasDescriptor,
 } from './matrix-rain-glyphs.js';
 import {
-  N_ROWS, CELL_W, CELL_H, WORLD_H,
-  configureDistanceFieldTexture, loadMSDF, buildGeometry, CameraController,
+  N_ROWS, CELL_W, CELL_H, WORLD_H, MSG_CAPACITY_DEFAULT,
+  configureDistanceFieldTexture, loadMSDF, buildGeometry, CameraController, clampTrailRange,
 } from './matrix-rain-geometry.js';
 import {
   CCP_ART, _CCP_POSES, CCP_SLOGANS,
@@ -161,7 +161,7 @@ export function initMatrixRain(element, opts = {}) {
     clusterRJitter:    0.20,
     squadSize:         5,
     trailCohesion:     0.7,
-    spawnReserves:     48,
+    msgCapacity:       MSG_CAPACITY_DEFAULT,
     webglCompat: true,
   };
   let _webglCompat = true;
@@ -1624,13 +1624,15 @@ export function initMatrixRain(element, opts = {}) {
     const attr = mesh.geometry.getAttribute('aFrustumVis');
     if (!attr) return;
     if (attr.isInterleavedBufferAttribute) {
+      // Rain columns only; the writer block keeps aFrustumVis = 0.
       const arr = attr.data.array;
       const stride = attr.data.stride;
-      for (let i = 0; i < attr.count; i++) arr[i * stride + attr.offset] = 1;
+      const nRain = _geomParams.nCols * N_ROWS;
+      for (let i = 0; i < nRain; i++) arr[i * stride + attr.offset] = 1;
       attr.data.needsUpdate = true;
       return;
     }
-    attr.array.fill(1);
+    attr.array.fill(1, 0, _geomParams.nCols * N_ROWS);
     attr.needsUpdate = true;
   }
 
@@ -2234,8 +2236,7 @@ export function initMatrixRain(element, opts = {}) {
     setTrailRange(min, max) {
       _geomParams.trailMin = min;
       _geomParams.trailMax = max;
-      const tMin = Math.max(0.001, Math.min(min, max));  // floor > 0 — shader divides by vTrail
-      const tMax = Math.max(tMin,  Math.max(min, max));
+      const [tMin, tMax] = clampTrailRange(min, max);
       const g   = mesh.geometry;
       const arr = g.getAttribute('aColB').array;
       for (let c = 0; c < _geomParams.nCols; c++) {

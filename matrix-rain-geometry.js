@@ -11,6 +11,30 @@ export const CELL_W  = 0.12;
 export const CELL_H  = 0.08;
 export const WORLD_H = 16;
 
+// ── Writer block (SPEC-message-reveal-v3 §3.2) ─────────────────────────────
+// Columns [nCols, nCols + msgCapacity) follow the rain columns in the instanced
+// geometry. The writer branch reads only aColIdx and aRowIdx for them.
+export const MSG_CAPACITY_DEFAULT = 128;
+export const MSG_CAPACITY_MIN     = 16;
+export const MSG_CAPACITY_MAX     = 256;
+
+/** Clamp a writer column count to [MSG_CAPACITY_MIN, MSG_CAPACITY_MAX] as an integer. */
+export function clampMsgCapacity(n) {
+  return Math.max(MSG_CAPACITY_MIN, Math.min(MSG_CAPACITY_MAX, Math.round(n)));
+}
+
+/**
+ * Order and clamp per-column trail bounds (world units).
+ * The lower bound stays above 0 because the shader divides by the trail.
+ * @param {number} min
+ * @param {number} max
+ * @returns {[number, number]} [tMin, tMax]
+ */
+export function clampTrailRange(min, max) {
+  const tMin = Math.max(0.001, Math.min(min, max));
+  return [tMin, Math.max(tMin, Math.max(min, max))];
+}
+
 // ── MSDF atlas ────────────────────────────────────────────────────────────
 export function configureDistanceFieldTexture(tex) {
   tex.flipY           = false;
@@ -70,6 +94,9 @@ class Cluster {
  * No Three.js is imported or used — safe to call from Node unit tests.
  * buildGeometry() calls this and wraps the result in THREE attributes.
  *
+ * Per-instance arrays cover nCols + msgCapacity columns. The writer block
+ * [nCols, nCols + msgCapacity) stays all zeros in every array returned here.
+ *
  * @returns {{
  *   colABuf:            Float32Array,   // (nCols*nRows)*4: wx, wz, speed, seed
  *   colBBuf:            Float32Array,   // (nCols*nRows)*4: yOff, scale, alpha, trail
@@ -82,8 +109,6 @@ class Cluster {
  *   clusterCenterBuf:   Float32Array,   // (nCols*nRows)*2: centroid (wx,wz) per cluster
  *   squadPhaseBuf:      Float32Array,   // nCols*nRows:    squad cycle-phase seed [0,1]
  *   spawnThetaBuf:      Float32Array,   // nCols*nRows:    normalised azimuth [0,1]
- *   reserveStart:       number,
- *   reserveOrigYOff:    Float32Array,   // spawnReserves: Y restore values for reserve pool
  *   clusterThetas:      number[],       // stratified cluster center angles (radians)
  *   nClusters:          number,
  * }}
@@ -110,16 +135,15 @@ export function buildClusterArrays({
   clusterRJitter  = 0.20,
   squadSize       = 5,
   trailCohesion   = 0.7,
-  spawnReserves   = 48,
+  msgCapacity     = MSG_CAPACITY_DEFAULT,
 } = {}) {
   const sMin  = Math.min(speedMin, speedMax);
   const sMax  = Math.max(speedMin, speedMax);
-  const tMin  = Math.max(0.001, Math.min(trailMin, trailMax));
-  const tMax  = Math.max(tMin, Math.max(trailMin, trailMax));
+  const [tMin, tMax] = clampTrailRange(trailMin, trailMax);
   const inner = shellInner;
   const outer = Math.max(shellOuter, inner + 0.1);
 
-  const total           = nCols * nRows;
+  const total           = (nCols + msgCapacity) * nRows;
   const colABuf         = new Float32Array(total * 4);   // wx, wz, speed, seed
   const colBBuf         = new Float32Array(total * 4);   // yOff, scale, alpha, trail
   const rawSpeedBuf     = new Float32Array(nCols);
@@ -242,12 +266,10 @@ export function buildClusterArrays({
   }
 
   // ── aClusterCenter centroid computation ──────────────────────────────────
-  // Regular (non-reserve) columns only; reserve entries filled in reserve loop below.
-  const reserveStart  = nCols - spawnReserves;
   const clusterSumX   = new Float32Array(nClusters);
   const clusterSumZ   = new Float32Array(nClusters);
   const clusterCount2 = new Int32Array(nClusters);
-  for (let c = 0; c < reserveStart; c++) {
+  for (let c = 0; c < nCols; c++) {
     const ci   = c % nClusters;
     const base = c * nRows * 4;
     clusterSumX[ci]  += colABuf[base];
@@ -262,7 +284,7 @@ export function buildClusterArrays({
     clusterCenterZ[ci] = clusterSumZ[ci] / cnt;
   }
   const clusterCenterBuf = new Float32Array(total * 2);
-  for (let c = 0; c < reserveStart; c++) {
+  for (let c = 0; c < nCols; c++) {
     const ci = c % nClusters;
     const cx = clusterCenterX[ci];
     const cz = clusterCenterZ[ci];
@@ -270,78 +292,6 @@ export function buildClusterArrays({
       const i2 = (c * nRows + row) * 2;
       clusterCenterBuf[i2]     = cx;
       clusterCenterBuf[i2 + 1] = cz;
-    }
-  }
-
-  // ── Reserve pool ──────────────────────────────────────────────────────────
-  // Last spawnReserves columns repositioned for predictable screen coverage.
-  // Cluster attributes reassigned to nearest cluster so reserves participate in
-  // correct burst timing during message reveals.
-  const reserveOrigYOff = new Float32Array(spawnReserves);
-  const rRing = (inner + outer) / 2;
-  for (let i = 0; i < spawnReserves; i++) {
-    const c     = reserveStart + i;
-    const frac  = spawnReserves > 1 ? i / (spawnReserves - 1) : 0.5;
-    const angle = (i / spawnReserves) * Math.PI * 2;
-    let rwx, rwz;
-    switch (topology) {
-      case 'ring':
-        rwx = Math.cos(angle) * rRing;
-        rwz = Math.sin(angle) * rRing;
-        break;
-      case 'curtain':
-        rwx = (frac * 2 - 1) * outer;
-        rwz = (Math.random() * 2 - 1) * inner;
-        break;
-      case 'rectangle':
-        rwx = (frac * 2 - 1) * rectW;
-        rwz = (Math.random() * 2 - 1) * rectH;
-        break;
-      default: // 'shell'
-        rwx = Math.cos(angle) * inner;
-        rwz = Math.sin(angle) * inner;
-    }
-
-    // Find the cluster center angularly closest to this reserve column's position.
-    let nearestCluster = 0, nearestDist = Infinity;
-    for (let ci = 0; ci < nClusters; ci++) {
-      const diff = Math.abs(((angle - clusters[ci].theta) % (Math.PI * 2) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
-      if (diff < nearestDist) { nearestDist = diff; nearestCluster = ci; }
-    }
-    const reserveCl = clusters[nearestCluster];
-    const reserveSquadIdx   = Math.floor(reserveCl._colCount / squadSize);
-    const reserveSquadPhase = reserveCl.squadPhases[Math.min(reserveSquadIdx, reserveCl.squadPhases.length - 1)];
-
-    let reserveColTheta;
-    if (topology === 'shell' || topology === 'ring') {
-      reserveColTheta = ((Math.atan2(rwz, rwx) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2);
-    } else if (topology === 'curtain') {
-      reserveColTheta = (rwx / outer + 1) / 2;
-    } else { // rectangle
-      reserveColTheta = (rwx / rectW + 1) / 2;
-    }
-
-    const reserveYOff = reserveCl.yCenter;
-    const base = c * nRows;
-    reserveOrigYOff[i] = reserveYOff;
-    for (let r = 0; r < nRows; r++) {
-      const i4  = (base + r) * 4;
-      colABuf[i4]     = rwx;
-      colABuf[i4 + 1] = rwz;
-      colBBuf[i4]     = reserveYOff;   // overwrite stale round-robin Y with cluster Y
-      const idx = base + r;
-      clusterHueBuf[idx]       = reserveCl.hue;
-      clusterBrightBuf[idx]    = reserveCl.brightness;
-      clusterSpeedBuf[idx]     = reserveCl.speed;
-      clusterBurstSeedBuf[idx] = reserveCl.burstSeed;
-      squadPhaseBuf[idx]       = reserveSquadPhase;
-      spawnThetaBuf[idx]       = reserveColTheta;
-    }
-    // aClusterCenter for reserve columns: use nearest cluster centroid
-    for (let r = 0; r < nRows; r++) {
-      const i2 = (c * nRows + r) * 2;
-      clusterCenterBuf[i2]     = clusterCenterX[nearestCluster];
-      clusterCenterBuf[i2 + 1] = clusterCenterZ[nearestCluster];
     }
   }
 
@@ -357,8 +307,6 @@ export function buildClusterArrays({
     clusterCenterBuf,
     squadPhaseBuf,
     spawnThetaBuf,
-    reserveStart,
-    reserveOrigYOff,
     clusterThetas: clusters.map(cl => cl.theta),
     nClusters,
   };
@@ -385,14 +333,14 @@ export function buildGeometry({
   clusterRJitter = 0.20,
   squadSize      = 5,
   trailCohesion  = 0.7,
-  spawnReserves  = 48,
+  msgCapacity    = MSG_CAPACITY_DEFAULT,
   webglCompat    = false,
 } = {}) {
   const arrays = buildClusterArrays({
     nCols, topology, shellInner, shellOuter, rectW, rectH,
     clusterCount, clusterSpread, radialBias, clusterUniform,
     clusterSpeedJitter, clusterYSpread, clusterRJitter,
-    squadSize, trailCohesion, spawnReserves,
+    squadSize, trailCohesion, msgCapacity,
     speedMin, speedMax, trailMin, trailMax,
   });
 
@@ -400,7 +348,6 @@ export function buildGeometry({
     colABuf, colBBuf, rawSpeedBuf, biasedTrailBuf,
     clusterHueBuf, clusterBrightBuf, clusterSpeedBuf, clusterBurstSeedBuf,
     clusterCenterBuf, squadPhaseBuf, spawnThetaBuf,
-    reserveStart, reserveOrigYOff,
   } = arrays;
 
   const geom = new THREE.InstancedBufferGeometry();
@@ -410,15 +357,16 @@ export function buildGeometry({
   geom.setAttribute('uv',       base.getAttribute('uv').clone());
   base.dispose();
 
-  const total  = nCols * N_ROWS;
+  const total  = (nCols + msgCapacity) * N_ROWS;
   const cellMetaBuf = new Float32Array(total * 4);
-  for (let c = 0; c < nCols; c++) {
+  for (let c = 0; c < nCols + msgCapacity; c++) {
+    const isRain = c < nCols;
     for (let row = 0; row < N_ROWS; row++) {
       const idx   = c * N_ROWS + row;
       const i4    = idx * 4;
       cellMetaBuf[i4]     = c;
       cellMetaBuf[i4 + 1] = row;
-      cellMetaBuf[i4 + 2] = 1.0;                  // aFrustumVis
+      cellMetaBuf[i4 + 2] = isRain ? 1.0 : 0.0;   // aFrustumVis; writer columns stay 0
       cellMetaBuf[i4 + 3] = spawnThetaBuf[idx];   // aSpawnTheta
     }
   }
@@ -468,12 +416,6 @@ export function buildGeometry({
   geom.instanceCount = total;
   geom._rawSpeed    = rawSpeedBuf;
   geom._biasedTrail = biasedTrailBuf;
-  geom._reservePool = {
-    reserveStart,
-    free:     Array.from({ length: spawnReserves }, (_, i) => reserveStart + i),
-    used:     new Set(),
-    origYOff: reserveOrigYOff,
-  };
   return geom;
 }
 
@@ -583,7 +525,7 @@ export class CameraController {
     if (!attr) return;
     const colA   = mesh.geometry.getAttribute('aColA');
     if (!colA) return;
-    const nRows  = attr.count / nCols;   // e.g. 72000 / 600 = 120
+    const nRows  = N_ROWS;
     const sphere = this._testSphere;
     sphere.radius = 8;  // large enough to cover a full column height and trail
 
