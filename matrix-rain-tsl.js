@@ -8,7 +8,7 @@
  */
 
 import {
-  Fn, float, int, vec2, vec3, vec4,
+  Fn, float, int, ivec2, vec2, vec3, vec4,
   attribute, uniform, varying,
   sin, cos, exp, sqrt, dot, normalize, length,
   floor, fract, mod, step, smoothstep, clamp, mix,
@@ -20,6 +20,9 @@ import {
   dFdx, dFdy,
 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
+import {
+  QUAD_H_FACTOR, ROW_STEP_FACTOR, MASK_ROWS, FLAG_LATCH_ONLY, FLAG_UNUSED,
+} from './matrix-rain-message.js';
 
 // ── Stable 2-component hash ───────────────────────────────────────────────
 // Identical to H2_GLSL in the original — keeps inputs small with fract() to
@@ -67,6 +70,12 @@ export function makeUniforms(glyphCount = 56, gridW = 8, gridH = 8, lutTexture =
     lutTexture.minFilter = lutTexture.magFilter = THREE.NearestFilter;
     lutTexture.needsUpdate = true;
   }
+  // Placeholders; initMatrixRain binds the real column data texture and letter atlas.
+  const msgColTex = new THREE.DataTexture(new Float32Array(4), 1, 1, THREE.RGBAFormat, THREE.FloatType);
+  msgColTex.minFilter = msgColTex.magFilter = THREE.NearestFilter;
+  msgColTex.needsUpdate = true;
+  const msgAtlasTex = new THREE.DataTexture(new Uint8Array(4), 1, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+  msgAtlasTex.needsUpdate = true;
   return {
     uGlyphCount:     uniform(glyphCount),
     uAtlasGridW:     uniform(gridW),
@@ -183,6 +192,22 @@ export function makeUniforms(glyphCount = 56, gridW = 8, gridH = 8, lutTexture =
     uMsgFadeStart:    uniform(0.0),    // B1: absolute uTime when per-column staggered fade began
     uMsgFadeDuration: uniform(1.0),    // B1: staggered fade duration in seconds
     uMsgFading:       uniform(0.0),    // B1: 1 = per-column fade active; 0 = use uMsgRevealProgress global
+    // Message writer columns (SPEC-message-reveal-v3 §3.11)
+    uMsgActive:     uniform(0.0),                          // 1 while a message is not idle
+    uMsgStart:      uniform(1e9),                          // first writer column index (= nCols)
+    uMsgColTex:     texture(msgColTex),                    // column data, 3 texels per writer column (§3.5)
+    uMsgCellW:      uniform(0.12),                         // show-time copy of uCellW
+    uMsgCellH:      uniform(0.08),                         // show-time copy of uCellH
+    uMsgOrigin:     uniform(new THREE.Vector3(0, 0, 0)),   // message plane origin
+    uMsgRight:      uniform(new THREE.Vector3(1, 0, 0)),   // message plane right vector (XZ)
+    uMsgAtlas:      texture(msgAtlasTex),                  // letter atlas (§3.7)
+    uMsgAtlasGrid:  uniform(new THREE.Vector2(1, 1)),      // letter atlas grid columns, rows
+    uMsgSettleTime: uniform(0.25),                         // s before a latched glyph-form cell shows its letter
+    uMsgDotHz:      uniform(2.0),                          // dot-form latched glyph mutation rate
+    uMsgFade:       uniform(0.0),                          // exit 'fade' ramp 0–1
+    uMsgRect:       uniform(new THREE.Vector4(0, 0, 0, 0)),// backdrop rectangle, screen UV
+    uMsgPlaneDist:  uniform(0.0),                          // view depth of the message plane
+    uMsgDim:        uniform(0.0),                          // backdrop dim amount (§3.10)
   };
 }
 
@@ -233,6 +258,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     uMsgTrailBoost, uMsgTrailDecay,
     uSettleSetBlend,
     uMsgFadeStart, uMsgFadeDuration, uMsgFading,
+    uMsgActive, uMsgStart, uMsgColTex, uMsgCellW, uMsgCellH, uMsgOrigin, uMsgRight, uMsgDotHz,
   } = uniforms;
 
   // ── Per-instance buffer attributes ────────────────────────────────────
@@ -261,6 +287,8 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
   const vFxMeta    = varying(vec4(),   'vFxMeta');     // (burst, bootFade, deathFade, cyclePhase)
   const vMsgMeta   = varying(vec4(),   'vMsgMeta');    // (colCenterX, cellWorldY, clusterHue, freezeUntil)
   const vLockState   = varying(vec4(),   'vLockState');  // (lockY, lockGlyph, lockTime, spawnActive)
+  // (latched, glyphIdx, latchAge, form); form 0 = rain cell, 1 = glyph-form writer, 2 = dot-form writer
+  const vMsgCell   = varying(vec4(),   'vMsgCell');
 
   // ── Degrees-to-radians conversion constant (build-time JS float node) ───
   const DEG_TO_RAD = float(Math.PI / 180);
@@ -327,6 +355,10 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     vFxMeta.assign(vec4(0.0, 1.0, 1.0, 0.0));
     vMsgMeta.assign(vec4(0.0, 0.0, 0.0, 0.0));
     vLockState.assign(vec4(float(-9999), float(-1), float(0), float(0)));
+    vMsgCell.assign(vec4(0.0, 0.0, 0.0, 0.0));
+
+    // Columns [uMsgStart, uMsgStart + msgCapacity) are message writer columns (§3.6).
+    const isWriter = aColIdxAttr.greaterThanEqual(uMsgStart);
 
     // Unpack per-column attributes — apply camera-follow offset to XZ world position
     const aWX    = aColAAttr.x.add(uColumnOffset.x);
@@ -389,7 +421,9 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const spawnGatePasses = aSpawnThetaAttr.lessThan(uSpawnWaveFront);
 
     // Bypass density+frustum cull for locked columns and spawn-below columns
-    If(densityPasses.and(aFrustumVisAttr.greaterThan(float(0.5))).and(spawnGatePasses).or(isLocked).or(isSpawnActive), () => {
+    If(isWriter.not().and(
+      densityPasses.and(aFrustumVisAttr.greaterThan(float(0.5))).and(spawnGatePasses).or(isLocked).or(isSpawnActive)
+    ), () => {
 
     If(bootFadeVal.greaterThanEqual(0.001), () => {
 
@@ -700,6 +734,91 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     }); // boot cull
 
     }); // density cull
+
+    // ── Message writer columns (SPEC-message-reveal-v3 §3.6) ─────────────
+    // Layer 10 of the motion stack: no rain motion layer applies here.
+    // Formula copies: writerHeadY, writerCellY, latchWindow, and trailRows in
+    // matrix-rain-message.js own these formulas; keep both copies identical.
+    If(isWriter.and(uMsgActive.greaterThan(float(0.5))), () => {
+      const slot = int(aColIdxAttr.sub(uMsgStart));
+      const tA = uMsgColTex.load(ivec2(int(0), slot));   // laneX, topY, mask, glyph
+      const tB = uMsgColTex.load(ivec2(int(1), slot));   // tWrite, tErase, speed, scale
+      const tC = uMsgColTex.load(ivec2(int(2), slot));   // flags, colSeed, r0, trail
+      const flags     = int(tC.x);
+      const unused    = flags.bitAnd(int(FLAG_UNUSED)).notEqual(int(0));
+      const latchOnly = flags.bitAnd(int(FLAG_LATCH_ONLY)).notEqual(int(0));
+      const laneX  = tA.x;
+      const topY   = tA.y;
+      const glyph  = tA.w;
+      const tWrite = tB.x;
+      const tErase = tB.y;
+      const speed  = max(tB.z, float(0.1));
+      const scale  = tB.w;
+      const colSeed = tC.y;
+      const r0     = tC.z;
+      const wTrail = max(tC.w, float(0.001));
+
+      const rowUnit = uMsgCellH.mul(ROW_STEP_FACTOR).mul(scale);
+      const rowsUp  = r0.sub(aRowIdxAttr);                         // (r0 − r)
+      const cellY   = uMsgOrigin.y.add(topY).add(rowsUp.mul(rowUnit));   // writerCellY
+
+      // Head distances in row units, positive = behind (above) the head (writerHeadY).
+      const dWrite = rowsUp.sub(tWrite.sub(uTime).mul(speed).div(rowUnit));
+      const dErase = rowsUp.sub(tErase.sub(uTime).mul(speed).div(rowUnit));
+      const wOk    = dWrite.greaterThanEqual(float(-0.5));
+      const eOk    = dErase.greaterThanEqual(float(-0.5));
+      const dist   = select(wOk.and(eOk), min(dWrite, dErase), select(eOk, dErase, dWrite));
+      const maxVisible = min(float(4.42).div(wTrail), uNRows.mul(1.2));   // trailRows
+      const inTrail = wOk.or(eOk).and(dist.lessThanEqual(maxVisible));
+
+      // Latch: mask row k = r − r0, window from latchWindow.
+      const k      = rowsUp.negate();
+      const inMask = k.greaterThanEqual(float(0)).and(k.lessThan(float(MASK_ROWS)));
+      const kI     = int(clamp(k, float(0), float(MASK_ROWS - 1)));
+      const bitSet = int(tA.z).shiftRight(kI).bitAnd(int(1)).notEqual(int(0));
+      const latchStart = tWrite.add(k.mul(rowUnit).div(speed));
+      const latchEnd   = tErase.add(k.mul(rowUnit).div(speed));
+      const latched = inMask.and(bitSet)
+        .and(uTime.greaterThanEqual(latchStart)).and(uTime.lessThan(latchEnd));
+
+      If(unused.not().and(latched.or(latchOnly.not().and(inTrail))), () => {
+        const isDot    = glyph.lessThan(float(-0.5));
+        const dotGlyph = floor(
+          h2(vec2(colSeed.mul(97).add(k), floor(uTime.mul(uMsgDotHz)))).mul(uGlyphCount)
+        );
+        vMsgCell.assign(vec4(
+          select(latched, float(1), float(0)),
+          select(isDot, dotGlyph, glyph),
+          uTime.sub(latchStart),
+          select(isDot, float(2), float(1)),
+        ));
+        vDist.assign(select(latched, float(0), dist));
+        vCellMeta.assign(vec4(aColIdxAttr, aRowIdxAttr, float(1), wTrail));
+
+        // Quads lie in the message plane: right = uMsgRight, outward = −fwdXZ.
+        const right   = vec3(uMsgRight.x, float(0), uMsgRight.z);
+        const outward = vec3(uMsgRight.z.negate(), float(0), uMsgRight.x);
+        vOutward.assign(outward);
+        const center = vec3(
+          uMsgOrigin.x.add(uMsgRight.x.mul(laneX)),
+          cellY,
+          uMsgOrigin.z.add(uMsgRight.z.mul(laneX)),
+        );
+        vMsgMeta.assign(vec4(center.x, cellY, float(0), float(0)));
+        const quad = scale.mul(QUAD_H_FACTOR);
+        const worldPos = center
+          .add(right.mul(positionGeometry.x).mul(uMsgCellW).mul(quad))
+          .add(vec3(0, 1, 0).mul(positionGeometry.y).mul(uMsgCellH).mul(quad));
+        vWorldPos.assign(worldPos);
+
+        const viewPos4  = cameraViewMatrix.mul(vec4(worldPos, 1.0));
+        const camDist3D = length(viewPos4.xyz);
+        If(camDist3D.greaterThanEqual(1.5), () => {
+          vDepthDim.assign(smoothstep(1.5, 3.5, camDist3D));
+          clipPos.assign(cameraProjectionMatrix.mul(viewPos4));
+        });
+      });
+    }); // writer columns
 
     return clipPos;
   })();

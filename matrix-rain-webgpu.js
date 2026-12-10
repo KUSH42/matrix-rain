@@ -33,6 +33,7 @@ import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { makeUniforms, buildGlyphMaterial } from './matrix-rain-tsl.js';
 import { PRESETS } from './matrix-rain-presets.js';
+import { TEXELS_PER_COLUMN } from './matrix-rain-message.js';
 import {
   buildHeatPass,
   buildPhosphorPass,
@@ -265,6 +266,17 @@ export function initMatrixRain(element, opts = {}) {
   uniforms.uWorldH.value      = WORLD_H;
   uniforms.uNRows.value       = N_ROWS;
   applyAtlasUniforms(atlasDesc);
+
+  // Message writer column data (SPEC-message-reveal-v3 §3.5): width 3, height msgCapacity.
+  function allocMsgColTex(capacity) {
+    const data = new Float32Array(capacity * TEXELS_PER_COLUMN * 4);
+    const tex  = new THREE.DataTexture(data, TEXELS_PER_COLUMN, capacity, THREE.RGBAFormat, THREE.FloatType);
+    tex.minFilter = tex.magFilter = THREE.NearestFilter;
+    tex.needsUpdate = true;
+    uniforms.uMsgColTex.value = tex;
+  }
+  allocMsgColTex(_geomParams.msgCapacity);
+  uniforms.uMsgStart.value = _geomParams.nCols;
 
   let material = buildGlyphMaterial(uniforms, atlasTex, { webglCompat: _webglCompat });
   applyGlyphWeightLUT(charSet, resolvedCount, uniforms);
@@ -1616,6 +1628,7 @@ export function initMatrixRain(element, opts = {}) {
     mesh.geometry.dispose();
     mesh.geometry = newGeom;
     s.geom = newGeom;
+    uniforms.uMsgStart.value = _geomParams.nCols;
     // Clear any active message — geometry rebuild invalidates all lock state
     if (msgState !== 'idle') _clearAllLocks(true);
   }
@@ -3443,6 +3456,7 @@ export function destroyMatrixRain(element) {
   s.material.dispose();
   s.geom.dispose();
   s.atlasTex.dispose();
+  s.uniforms.uMsgColTex.value.dispose();
   s.dummyRT.dispose();
   s._cleanup?.();
   s.renderer.dispose();

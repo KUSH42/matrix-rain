@@ -119,6 +119,33 @@ describe('makeUniforms() default scalar values', () => {
   it('uMsgBandSuppress defaults to 0', () => expect(u.uMsgBandSuppress.value).toBe(0));
   it('uMsgSettleSharpness defaults to 4', () => expect(u.uMsgSettleSharpness.value).toBe(4));
 
+  // Message writer columns (SPEC-message-reveal-v3 §3.11). uMsgActive 0 and uMsgStart 1e9
+  // keep every writer column culled until initMatrixRain and a message set them.
+  it('uMsgActive defaults to 0 and uMsgStart to 1e9', () => {
+    expect(u.uMsgActive.value).toBe(0);
+    expect(u.uMsgStart.value).toBe(1e9);
+  });
+  it('message plane and cell uniforms use the §3.11 defaults', () => {
+    expect(u.uMsgCellW.value).toBeCloseTo(0.12);
+    expect(u.uMsgCellH.value).toBeCloseTo(0.08);
+    expect(u.uMsgOrigin.value.toArray()).toEqual([0, 0, 0]);
+    expect(u.uMsgRight.value.toArray()).toEqual([1, 0, 0]);
+    expect(u.uMsgAtlasGrid.value.toArray()).toEqual([1, 1]);
+    expect(u.uMsgRect.value.toArray()).toEqual([0, 0, 0, 0]);
+  });
+  it('message timing and dim uniforms use the §3.11 defaults', () => {
+    expect(u.uMsgSettleTime.value).toBeCloseTo(0.25);
+    expect(u.uMsgDotHz.value).toBe(2);
+    expect(u.uMsgFade.value).toBe(0);
+    expect(u.uMsgPlaneDist.value).toBe(0);
+    expect(u.uMsgDim.value).toBe(0);
+  });
+  it('uMsgColTex placeholder is a 1x1 zero float texture', () => {
+    const img = u.uMsgColTex.value.image;
+    expect([img.width, img.height]).toEqual([1, 1]);
+    expect(Array.from(img.data)).toEqual([0, 0, 0, 0]);
+  });
+
   // EOL
   it('uEolFlash defaults to 0.6', () => expect(u.uEolFlash.value).toBeCloseTo(0.6));
   it('uEolFreezeStart defaults to 0.80', () => expect(u.uEolFreezeStart.value).toBeCloseTo(0.80));
