@@ -228,7 +228,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     uColor, uGlobalAlpha, uDepth, uPomSteps, uNormalStrength,
     uLightDir, uGlyphChroma,
     uSpeedMul, uMaxYaw, uFacingJitter, uFlatZ, uForwardFacing, uGlobeInteract, uSwayAmt, uSwayDecay,
-    uMsgRevealProgress, uMsgBoost, uMsgRevealY, uMsgRevealBand, uMsgRevealActive, uMsgXMin, uMsgXMax, uMsgBandSuppress,
+    uMsgBoost,
     uGlyphWeightLUT,
     uBrightness, uBreathAmt, uWaveSpeed, uWaveAmt, uWaveCrests, uEntrainAmt, uEntrainSpeed, uEntrainCrests, uWeightedGlyphs, uReverseChance,
     uDensity,
@@ -250,15 +250,13 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     uGlyphSpinAmt, uGlyphSpinSpeed,
     uHueDriftRate, uHueDriftAmt,
     uHeadOvershootAmt,
-    uMsgSettleSharpness,
     uGravityStrength, uGravityRate,
     uPerspectiveWorldX, uPerspectiveStrength,
     uMorseRate, uMorseAmt,
     uSpiralAmt, uSpiralRate, uSpiralPitch,
     uMsgTrailBoost, uMsgTrailDecay,
-    uSettleSetBlend,
-    uMsgFadeStart, uMsgFadeDuration, uMsgFading,
     uMsgActive, uMsgStart, uMsgColTex, uMsgCellW, uMsgCellH, uMsgOrigin, uMsgRight, uMsgDotHz,
+    uMsgAtlas, uMsgAtlasGrid, uMsgSettleTime, uMsgFade, uMsgRect, uMsgPlaneDist, uMsgDim,
   } = uniforms;
 
   // ── Per-instance buffer attributes ────────────────────────────────────
@@ -274,7 +272,6 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
   const aFrustumVisAttr        = attribute('aFrustumVis',       'float'); // 1 = visible in frustum, 0 = culled
   const aSpawnThetaAttr        = attribute('aSpawnTheta',       'float'); // normalised angular position [0, 1] for spawn wave
   const aClusterCenterAttr     = webglCompat ? vec2(0.0, 0.0) : attribute('aClusterCenter', 'vec2');
-  const aFreezeUntilAttr       = webglCompat ? float(0.0) : attribute('aFreezeUntil', 'float');
   const aHeadOvershootAttr     = webglCompat ? float(0.0) : attribute('aHeadOvershoot', 'float');
 
   // ── Varyings shared between vertex and fragment stages ─────────────────
@@ -285,8 +282,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
   const vOutward   = varying(vec3(),   'vOutward');
   const vWorldPos  = varying(vec3(),   'vWorldPosR');
   const vFxMeta    = varying(vec4(),   'vFxMeta');     // (burst, bootFade, deathFade, cyclePhase)
-  const vMsgMeta   = varying(vec4(),   'vMsgMeta');    // (colCenterX, cellWorldY, clusterHue, freezeUntil)
-  const vLockState   = varying(vec4(),   'vLockState');  // (lockY, lockGlyph, lockTime, spawnActive)
+  const vMsgMeta   = varying(vec4(),   'vMsgMeta');    // (colCenterX, cellWorldY, clusterHue, unused)
   // (latched, glyphIdx, latchAge, form); form 0 = rain cell, 1 = glyph-form writer, 2 = dot-form writer
   const vMsgCell   = varying(vec4(),   'vMsgCell');
 
@@ -354,7 +350,6 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     vWorldPos.assign(vec3(0));
     vFxMeta.assign(vec4(0.0, 1.0, 1.0, 0.0));
     vMsgMeta.assign(vec4(0.0, 0.0, 0.0, 0.0));
-    vLockState.assign(vec4(float(-9999), float(-1), float(0), float(0)));
     vMsgCell.assign(vec4(0.0, 0.0, 0.0, 0.0));
 
     // Columns [uMsgStart, uMsgStart + msgCapacity) are message writer columns (§3.6).
@@ -409,21 +404,12 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
       .clamp(0.0, 1.0);
     const densityPasses = h2(vec2(aColIdxAttr.mul(0.137).add(0.5), float(42.7))).lessThanEqual(zonedDensity);
 
-    // ── Lock state — read before density cull so bypass logic is always available ──
-    const aLockStateAttr = attribute('aLockState', 'vec4');
-    const isLocked      = aLockStateAttr.z.greaterThan(float(0.0));
-    const isSpawnActive = aLockStateAttr.w.greaterThan(float(0.5));
-    // Write varying unconditionally so fragment always has a valid value
-    vLockState.assign(aLockStateAttr);
-
     // Spawn wave gate — columns with aSpawnTheta >= uSpawnWaveFront are suppressed.
-    // isLocked and isSpawnActive columns (message reveal, reserves) bypass this gate.
     const spawnGatePasses = aSpawnThetaAttr.lessThan(uSpawnWaveFront);
 
-    // Bypass density+frustum cull for locked columns and spawn-below columns
-    If(isWriter.not().and(
-      densityPasses.and(aFrustumVisAttr.greaterThan(float(0.5))).and(spawnGatePasses).or(isLocked).or(isSpawnActive)
-    ), () => {
+    // Rain columns only; writer columns take the branch after this block.
+    If(isWriter.not()
+      .and(densityPasses).and(aFrustumVisAttr.greaterThan(float(0.5))).and(spawnGatePasses), () => {
 
     If(bootFadeVal.greaterThanEqual(0.001), () => {
 
@@ -461,8 +447,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
       );
       const morseOn     = step(morseCycleT, morseOnFrac);
       const morseFactor = morseOn.add(float(1.0).sub(morseOn).mul(float(1.0).sub(uMorseAmt)));
-      const morseFinal  = select(isLocked, float(1.0), morseFactor);
-      vCellMeta.z.assign(vCellMeta.z.mul(morseFinal));
+      vCellMeta.z.assign(vCellMeta.z.mul(morseFactor));
       vMsgMeta.z.assign(aClusterHueAttr);
 
       // Static world-Y of this cell
@@ -556,16 +541,6 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
 
       const headY = aYOff.add(uWorldH.mul(0.5)).sub(revCyclePos).toVar('headY');
 
-      // ── Lock-freeze: pin headY for locked columns ────────────────────
-      headY.assign(select(isLocked, aLockStateAttr.x, headY));
-      // Suppress death-fade so the frozen glyph never vanishes mid-hold
-      vFxMeta.z.assign(select(isLocked, float(1.0), vFxMeta.z));
-
-      // B3: Freeze-trail — pin headY using lockY while aFreezeUntil > uTime (post-release)
-      vMsgMeta.w.assign(aFreezeUntilAttr);
-      const isFrozenV = aFreezeUntilAttr.greaterThan(uTime);
-      headY.assign(select(isFrozenV.and(isLocked.not()), aLockStateAttr.x, headY));
-
       // ── Head overshoot — bounce inertia surge ─────────────────────────
       const overPhase   = fract(uTime.div(float(4.0)).add(aHeadOvershootAttr));
       // Gaussian pulse: peak at overPhase=0.12, σ=0.03 (2σ²=0.0018)
@@ -575,10 +550,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
       const overDisplace = overPulse.mul(uHeadOvershootAmt).mul(cellStep);
       // Forward direction: downward columns → negative headY delta; reversed → positive
       const overSign = select(isRev, float(1.0), float(-1.0));
-      // Locked columns: overshoot suppressed (headY already pinned by lock-freeze)
-      headY.assign(select(isLocked, headY,
-        headY.add(overSign.mul(overDisplace))
-      ));
+      headY.addAssign(overSign.mul(overDisplace));
 
       // Signed trail distance: positive = behind head (in the trail).
       // Forward: trail is above head (cellY > headY). Reverse: below (headY > cellY).
@@ -597,13 +569,9 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         // waveOffset displaces the rendered glyph position in world Y, not headY.
         // Keeping it out of headY means dist (trail gradient) is never affected,
         // so the wave cannot cause apparent fall-direction reversal.
-        // Lock-head cells snap to lockY so all message chars align on the same Y.
-        const isVertLockHead = isLocked
-          .and(dist.greaterThanEqual(float(-0.5)))
-          .and(dist.lessThan(float(0.5)));
-        const lockedCellY = select(isVertLockHead, aLockStateAttr.x, cellY.add(effectiveWaveOffset));
-        vMsgMeta.y.assign(lockedCellY);
-        const colCenter   = vec3(aWX, lockedCellY, wz).toVar();
+        const placedCellY = cellY.add(effectiveWaveOffset);
+        vMsgMeta.y.assign(placedCellY);
+        const colCenter   = vec3(aWX, placedCellY, wz).toVar();
         const toTarget    = vec2(aWX.negate(), float(-2).sub(wz));
         const targetAngle = atan(toTarget.x, toTarget.y);
         // Camera-facing angle: project camera→column direction onto XZ plane
@@ -626,12 +594,9 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         vOutward.assign(outward);
 
         // Wobble-in: full amplitude at head (dist=0), decays exponentially into trail
-        // Suppressed for locked head cells so message chars stay perfectly still.
-        const sway = select(isVertLockHead, float(0),
-          sin(uTime.mul(0.4).add(aSeed.mul(6.2832)))
-            .mul(uSwayAmt)
-            .mul(exp(dist.negate().mul(uSwayDecay)))
-        );
+        const sway = sin(uTime.mul(0.4).add(aSeed.mul(6.2832)))
+          .mul(uSwayAmt)
+          .mul(exp(dist.negate().mul(uSwayDecay)));
         colCenter.addAssign(right.mul(sway));
 
         // ── Lateral shimmer — thermal refraction oscillation ─────────────────
@@ -640,11 +605,9 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         ); // per-column frequency multiplier ∈ [0.7, 1.3]
         const shimmerPhase = h2(vec2(aSeed.mul(3.3), float(0.61))).mul(6.2832);
         const shimmerDecay = exp(max(dist, 0.0).negate().mul(1.5));
-        const shimmerDisp  = select(isVertLockHead, float(0.0),
-          sin(
-            uTime.mul(uShimmerFreq).mul(shimmerFreqMul).mul(6.2832).add(shimmerPhase)
-          ).mul(uShimmerAmt).mul(shimmerDecay)
-        );
+        const shimmerDisp  = sin(
+          uTime.mul(uShimmerFreq).mul(shimmerFreqMul).mul(6.2832).add(shimmerPhase)
+        ).mul(uShimmerAmt).mul(shimmerDecay);
         colCenter.addAssign(right.mul(shimmerDisp));
 
         // ── Cluster gravity well ──────────────────────────────────────────────
@@ -664,9 +627,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         // changes, gravity phase distribution changes proportionally; this is acceptable.
         const gravPhase = aClusterBurstSeedAttr.mul(6.2832);
         const gravSin   = sin(uTime.mul(uGravityRate).mul(6.2832).add(gravPhase));
-        // Guard: isLocked columns are message reveal columns — displacing them moves visible
-        // message characters off their intended position. Zero out the displacement.
-        const gravDisp  = select(isLocked, float(0.0), gravSin.mul(uGravityStrength));
+        const gravDisp  = gravSin.mul(uGravityStrength);
         colCenter.addAssign(vec3(gravUnitX.mul(gravDisp), float(0), gravUnitZ.mul(gravDisp)));
 
         // ── Spiral formation ─────────────────────────────────────────────────
@@ -680,10 +641,8 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         const sinSpiral = sin(spiralA);
         const spiralNewX = aColAAttr.x.mul(cosSpiral).sub(aColAAttr.y.mul(sinSpiral));
         const spiralNewZ = aColAAttr.x.mul(sinSpiral).add(aColAAttr.y.mul(cosSpiral));
-        // Guard: isLocked columns are message reveal columns.
-        const spiralAmt = select(isLocked, float(0.0), uSpiralAmt);
-        const spiralDX  = spiralNewX.sub(aColAAttr.x).mul(spiralAmt);
-        const spiralDZ  = spiralNewZ.sub(aColAAttr.y).mul(spiralAmt);
+        const spiralDX  = spiralNewX.sub(aColAAttr.x).mul(uSpiralAmt);
+        const spiralDZ  = spiralNewZ.sub(aColAAttr.y).mul(uSpiralAmt);
         colCenter.addAssign(vec3(spiralDX, float(0), spiralDZ));
 
         // Per-column Z-rotation ±5°
@@ -694,13 +653,10 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
         const rotUp    = vec3(0, 1, 0).mul(cosR).sub(right.mul(sinR));
 
         // Drip stretch — Y-scale at head for mercury-drip effect
-        // Disabled for locked heads so message chars are uniformly sized.
         const scaleJitter = float(1).add(
           h2(vec2(aColIdxAttr.mul(0.53), aRowIdxAttr.mul(0.17))).sub(0.5).mul(0.20)
         );
-        const dripStretch = select(isVertLockHead, float(1),
-          float(1).add(uDripAmt.mul(exp(max(dist, 0.0).negate().mul(1.5))))
-        );
+        const dripStretch = float(1).add(uDripAmt.mul(exp(max(dist, 0.0).negate().mul(1.5))));
         const sX = aScale.mul(scaleJitter).mul(2.2);
         const sY = aScale.mul(scaleJitter).mul(2.2).mul(dripStretch);
 
@@ -827,12 +783,21 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
   // FRAGMENT STAGE
   // ═══════════════════════════════════════════════════════════════════════
   const outputNode = Fn(() => {
+    // ── Message writer cell state (SPEC-message-reveal-v3 §3.6) ─────────
+    const msgForm     = vMsgCell.w;                                   // 0 rain, 1 glyph form, 2 dot form
+    const isWriterCell = msgForm.greaterThan(float(0.5));
+    const msgLatched  = isWriterCell.and(vMsgCell.x.greaterThan(float(0.5)));
+    const latchAge    = vMsgCell.z;
+    // Latched glyph-form cell past the settle time shows its letter from uMsgAtlas.
+    const isLetter    = msgLatched.and(msgForm.lessThan(float(1.5)))
+      .and(latchAge.greaterThanEqual(uMsgSettleTime));
+
     // ── Per-column trail decay ─────────────────────────────────────────
     const d        = max(vDist, 0.0);
     const halfDist = float(0.6931).div(vCellMeta.w); // ln(2)/trail = 50 % point
     const accel    = select(d.greaterThan(halfDist), float(1.5), float(1.0));
     const trail    = exp(d.negate().mul(vCellMeta.w).mul(accel));
-    If(trail.lessThan(0.012), () => { Discard(); });
+    If(trail.lessThan(0.012).and(msgLatched.not()), () => { Discard(); });
 
     // View-space vectors — used by POM tangent frame below
     const toFrag   = vWorldPos.sub(cameraPosition);
@@ -842,7 +807,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     // Early discard if max possible alpha is sub-visible
     const maxAlpha = pow(trail.mul(vCellMeta.z).mul(vDepthDim), 1.3)
       .mul(uGlobalAlpha).mul(vFxMeta.y);
-    If(maxAlpha.lessThan(0.015), () => { Discard(); });
+    If(maxAlpha.lessThan(0.015).and(msgLatched.not()), () => { Discard(); });
 
     // ── Glyph selection ───────────────────────────────────────────────
     const cellId      = vec2(floor(vCellMeta.x.add(0.5)), floor(vCellMeta.y.add(0.5)));
@@ -862,12 +827,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const holdSec    = select(isHead,
       float(0.067),                            // head: ~15 Hz — deliberately not scaled by uHoldMult
       nonHeadHold
-    ).toVar('holdSec');
-    // B3: Freeze-trail — frozen cells use static holdSec so glyphs don't churn after lock release
-    const isFrozenF = vMsgMeta.w.greaterThan(uTime);
-    holdSec.assign(select(isFrozenF, float(10000.0), holdSec));
-
-    // (Old cascade wave machinery removed — replaced by per-column lock state)
+    );
 
     // During burst, each cell independently cycles at uBurstGlyphRate Hz by replacing
     // holdSec with 1/uBurstGlyphRate. This preserves per-cell phase staggering (via
@@ -909,43 +869,12 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
       baseGlyph,
       mutGlyph,
     );
-    const glyphIdx = baseOrMut.toVar('glyphIdx');
-
-    // ── Lock-head glyph override ───────────────────────────────────────────
-    // Locked columns have their head glyph frozen to the target character.
-    const lockGlyph  = vLockState.y;
-    const lockActive = vLockState.z.greaterThan(float(0.0));
-    const isLockHead = lockActive
-      .and(vDist.greaterThanEqual(float(-0.5)))
-      .and(vDist.lessThan(float(0.5)));
-    const hasLockTarget = lockGlyph.greaterThanEqual(float(0.0));
-    // Scramble-to-settle: locked head transitions probabilistically from mutGlyph → lockGlyph
-    // over 1/uMsgSettleSharpness seconds. Per-lock coin (stable across frames) drives the gate.
-    const lockAge      = uTime.sub(vLockState.z);
-    const settleT      = clamp(lockAge.mul(uMsgSettleSharpness), float(0.0), float(1.0));
-    const settleCoin   = fract(sin(vLockState.z.mul(31.7).add(vMsgMeta.x.mul(47.3))).mul(43758.5453));
-    const useLockGlyph = settleCoin.lessThan(settleT).and(hasLockTarget);
-    // A3: Row-constrained scramble — narrow mutating candidates to the same atlas row as target.
-    // safeLockGlyph guards against lockGlyph=-1 (no target); settleBlend gated by hasLockTarget.
-    const safeLockGlyph = max(lockGlyph, float(0.0));
-    const targetRow     = floor(safeLockGlyph.div(float(uAtlasGridW)));
-    const rowStart      = targetRow.mul(float(uAtlasGridW));
-    const mutGlyphRow   = rowStart.add(floor(fract(mutHash.mul(uGlyphCount)).mul(float(uAtlasGridW))));
-    const settleBlend   = select(hasLockTarget, uSettleSetBlend, float(0.0));
-    const mutGlyphBlend = mix(mutGlyph.toFloat(), mutGlyphRow.toFloat(), settleBlend).floor();
-    glyphIdx.assign(select(isLockHead, select(useLockGlyph, lockGlyph, mutGlyphBlend), glyphIdx));
-
-    // Suppress non-locked fragments inside the message reveal band.
-    // Gated by uMsgBandSuppress (user toggle) and uMsgRevealActive (set when first glyph locks).
-    // X bounds (screen UV) are computed from the message text layout so suppression
-    // covers only the text's horizontal extent, not the full screen width.
-    If(uMsgBandSuppress.greaterThan(float(0.0))
-        .and(uMsgRevealActive.greaterThan(float(0.0)))
-        .and(lockActive.not()), () => {
-      const inY = abs(vMsgMeta.y.sub(uMsgRevealY)).lessThan(uMsgRevealBand);
-      const inX = screenUV.x.greaterThan(uMsgXMin).and(screenUV.x.lessThan(uMsgXMax));
-      If(inY.and(inX), () => { Discard(); });
-    });
+    // Latched writer cells: dot form uses the rain-atlas index from the vertex stage;
+    // glyph form shows the mutating rain glyph until it switches to its letter.
+    const glyphIdx = select(msgLatched,
+      select(msgForm.greaterThan(float(1.5)), vMsgCell.y, mutGlyph),
+      baseOrMut,
+    ).toVar('glyphIdx');
 
     // Film grain
     const sampleX = select(frontFacing, vUvRain.x, float(1).sub(vUvRain.x));
@@ -969,7 +898,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const driftRadFull = sin(
       uTime.mul(uHueDriftRate).mul(driftSpeed).mul(6.2832).add(driftPhase)
     ).mul(uHueDriftAmt.mul(float(Math.PI / 180)));
-    const driftRad = select(isLockHead, float(0.0), driftRadFull);
+    const driftRad = select(msgLatched, float(0.0), driftRadFull);
     tintedColor.assign(hueRotateRGB(tintedColor, driftRad));
 
     // Color: head burns white, trail has two-stage ramp down to dark-green floor
@@ -1004,7 +933,8 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
       vec2(flashBucket.mul(0.13), flashBucket.mul(0.07))
     ));
     const flashAge       = fract(uTime.mul(30.0));
-    const flashIntensity = float(1).sub(flashAge.mul(flashAge)).mul(step(flashH, 0.008));
+    const flashIntensity = float(1).sub(flashAge.mul(flashAge)).mul(step(flashH, 0.008))
+      .mul(select(msgLatched, float(0.0), float(1.0)));
     col2.assign(mix(col2, vec3(2.4), flashIntensity));
 
     // Atmospheric depth tint — distant columns shift toward cyan
@@ -1017,13 +947,11 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const clusterHueDeg = vMsgMeta.z.mul(uClusterHueRange);
     col2.assign(hueRotateRGB(col2, clusterHueDeg.mul(DEG_TO_RAD)));
 
-    // ── Lock-head brightness settle ────────────────────────────────────
-    // Brief flare on lock, then cool down to normal trail-head brightness over 1 s.
-    // lockAge already declared above (scramble-to-settle section) — reuse it here.
-    const lockSettle = smoothstep(0.0, 1.0, lockAge); // 0 → 1 over 1 s
-    // Flare briefly on lock (1.5× boost), then settle permanently at uMsgBoost.
+    // ── Latched writer cell brightness ─────────────────────────────────
+    // 1.5× uMsgBoost flare at latch, settling to uMsgBoost over 1 s.
+    const lockSettle = smoothstep(0.0, 1.0, latchAge);
     const lockBoost  = mix(uMsgBoost.mul(1.5), uMsgBoost, lockSettle);
-    col2.mulAssign(select(isLockHead, lockBoost, float(1.0)));
+    col2.mulAssign(select(msgLatched, lockBoost, float(1.0)));
 
     // ── Panel tangent frame (kept for lighting) ───────────────────────
     const panelRight = vec3(vOutward.z, 0.0, vOutward.x.negate());
@@ -1045,10 +973,8 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
 
     const numSteps = int(max(uPomSteps.toFloat(), 3.0));
     const stepSize = float(1).div(numSteps.toFloat());
-    // Locked head cells (message reveal) get zero POM depth — concave glyphs like 'R'
-    // flicker as the screen-space march direction changes with camera movement, causing
-    // the ray to oscillate between different ink regions across the glyph's counter.
-    const pomDepth = select(isLockHead, float(0.0), uDepth.mul(pomFade));
+    // Letter cells sample uMsgAtlas, not the rain atlas, so they skip POM.
+    const pomDepth = select(isLetter, float(0.0), uDepth.mul(pomFade));
     const stepFace = screenUV.sub(0.5).mul(2.0).mul(pomDepth).mul(stepSize);
 
     const currentFace = vUvRain.toVar('cfUV');
@@ -1089,7 +1015,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     // ── Glyph rotation — per-cell spin around cell centre ─────────────────
     const spinCellPhase = h2(cellId.mul(0.59).add(0.07)).mul(6.2832);
     const spinCellSpeed = float(0.6).add(h2(cellId.mul(0.41).add(0.03)).mul(0.8));
-    const spinDecay     = select(isLockHead, float(0.0), exp(d.negate().mul(2.0)));
+    const spinDecay     = select(msgLatched, float(0.0), exp(d.negate().mul(2.0)));
     const spinAngle     = uTime.mul(uGlyphSpinSpeed).mul(spinCellSpeed).mul(6.2832)
       .add(spinCellPhase)
       .mul(uGlyphSpinAmt)
@@ -1108,20 +1034,29 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     // MTSDF anti-aliased mask at POM-displaced position
     const sdfG = sampleGlyph(spinFace, glyphIdx, useSDF);
     const aa   = float(0.5).div(glyphScreenPxRange(spinFace, glyphIdx));
-    const mask = smoothstep(float(0.5).sub(aa), float(0.5).add(aa), sdfG).toVar('mask');
+    // Letter atlas: same cell UV mapping as glyphAtlasUV (flipY false), alpha = coverage.
+    const letterSU = select(frontFacing, vUvRain.x, float(1).sub(vUvRain.x));
+    const letterUV = vec2(
+      mod(vMsgCell.y, uMsgAtlasGrid.x).add(letterSU).div(uMsgAtlasGrid.x),
+      floor(vMsgCell.y.div(uMsgAtlasGrid.x)).add(float(1).sub(vUvRain.y)).div(uMsgAtlasGrid.y),
+    );
+    const letterA = texture(uMsgAtlas, letterUV).a;
+    const mask = select(isLetter, letterA,
+      smoothstep(float(0.5).sub(aa), float(0.5).add(aa), sdfG)).toVar('mask');
     If(mask.lessThan(0.01), () => { Discard(); });
 
     // ── Inverted/negative glyph cells ─────────────────────────────────────
     // Per-cell stable hash — same cell is always normal or inverted.
     const invertHash = h2(cellId.mul(0.83).add(0.11));
-    const isInverted = invertHash.lessThan(uInversionChance).and(isLockHead.not());
+    const isInverted = invertHash.lessThan(uInversionChance).and(msgLatched.not());
     mask.assign(select(isInverted, float(1.0).sub(mask), mask));
 
     // ── Per-glyph chromatic aberration at head ─────────────────────────
     // Additive fringe: sample R/B at shifted UVs, add the divergence from the
     // center mask as new colored light. This is visible for any glyph color,
     // including pure green where the old ratio approach was a no-op (0 * ratio = 0).
-    const aberration = exp(max(vDist, 0.0).negate().mul(1.5)).mul(uGlyphChroma);
+    const aberration = exp(max(vDist, 0.0).negate().mul(1.5)).mul(uGlyphChroma)
+      .mul(select(isLetter, float(0.0), float(1.0)));
     const chromaOff  = aberration.mul(0.03);
     const rUV    = clamp(vec2(spinFace.x.add(chromaOff), spinFace.y), 0.005, 0.995);
     const bUV    = clamp(vec2(spinFace.x.sub(chromaOff), spinFace.y), 0.005, 0.995);
@@ -1138,12 +1073,13 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
 
     // Edge emission glow — laser-etched holographic corona
     const edgeDist = abs(sdfG.sub(0.5));
-    const edgeGlow = exp(edgeDist.negate().mul(18.0)).mul(uEdgeGlow);
+    const edgeGlow = exp(edgeDist.negate().mul(18.0)).mul(uEdgeGlow)
+      .mul(select(isLetter, float(0.0), float(1.0)));
     col2.addAssign(uColor.mul(edgeGlow).mul(trail));
 
     // ── Normals + Lighting ─────────────────────────────────────────────
     const fakeN = vec3(0, 0, 1).toVar('fakeN');
-    If(trail.greaterThan(0.25), () => {
+    If(trail.greaterThan(0.25).and(isLetter.not()), () => {
       const eps = float(0.04);
       const mL  = sampleGlyph(spinFace.add(vec2(eps.negate(), 0)), glyphIdx, useSDF);
       const mR  = sampleGlyph(spinFace.add(vec2(eps,           0)), glyphIdx, useSDF);
@@ -1180,30 +1116,25 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
 
     // ── Final alpha ────────────────────────────────────────────────────
     const rawBright = trail.mul(mask).mul(vCellMeta.z).mul(vDepthDim).toVar('rawBright');
-    // Locked head cell: force full brightness shaped by MSDF mask.
-    // B1: When uMsgFading=1, each column fades independently using vLockState.w as a time offset.
-    //     When uMsgFadeStart=0 and uMsgFading=0, effectiveFadeT is large-negative → clamped to 0
-    //     → perColFadeMult=1.0 → identical to original behaviour during reveal/hold phases.
-    const fadeOffset      = vLockState.w;  // seconds of delay for this column (written at hold→fading)
-    const effectiveFadeT  = clamp(
-      uTime.sub(uMsgFadeStart).sub(fadeOffset).div(max(uMsgFadeDuration, float(0.001))),
-      float(0.0), float(1.0)
-    );
-    const perColFadeMult  = float(1.0).sub(effectiveFadeT);
-    rawBright.assign(select(isLockHead,
-      select(uMsgFading.greaterThan(float(0.5)), perColFadeMult, uMsgRevealProgress).mul(mask),
-      rawBright));
-    // Trail cells of locked columns: fade in over 0.6 s so they don't pop in abruptly
-    const trailFadeIn = smoothstep(0.0, 0.6, lockAge);
-    const isLockTrail = lockActive.and(isLockHead.not());
-    rawBright.assign(select(isLockTrail, rawBright.mul(trailFadeIn), rawBright));
-    // A2: Trail boost — locked-column trail cells brighten near the head, decaying into trail.
-    // exp(-d * decay) gives max boost at d=0 (head), decaying toward 0 deeper in the trail.
+    // A2: Trail boost — writer trail cells brighten near the head, decaying into trail.
     // uMsgTrailBoost=0 (default) makes trailBoostAmt=1.0 — no-op.
     const trailBoostAmt = float(1.0).add(
       uMsgTrailBoost.mul(exp(d.negate().mul(uMsgTrailDecay)))
     );
-    col2.mulAssign(select(isLockTrail, trailBoostAmt, float(1.0)));
+    col2.mulAssign(select(isWriterCell.and(msgLatched.not()), trailBoostAmt, float(1.0)));
+    // Writer cells fade out with the exit 'fade' ramp.
+    rawBright.mulAssign(select(isWriterCell, float(1.0).sub(uMsgFade), float(1.0)));
+
+    // ── Backdrop dim (§3.10) — rain cells behind the message plane ──────
+    // uMsgRect = (xMin, yMin, xMax, yMax) in screenUV; 0.03 UV linear feather outside it.
+    const rectOut  = max(
+      max(uMsgRect.x.sub(screenUV.x), screenUV.x.sub(uMsgRect.z)),
+      max(uMsgRect.y.sub(screenUV.y), screenUV.y.sub(uMsgRect.w)),
+    );
+    const rectMask = float(1.0).sub(clamp(rectOut.div(0.03), float(0.0), float(1.0)));
+    const viewDepth = cameraViewMatrix.mul(vec4(vWorldPos, 1.0)).z.negate();
+    const isBehind  = viewDepth.greaterThan(uMsgPlaneDist).and(isWriterCell.not());
+    rawBright.mulAssign(select(isBehind, float(1.0).sub(uMsgDim.mul(rectMask)), float(1.0)));
 
     // ── Scanline glow — CRT-style horizontal scan flash ───────────────────
     // Cells near the current scan front (uScanWorldY) briefly light up.
@@ -1239,99 +1170,6 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
   material.toneMapped  = false;
   material.vertexNode  = vertexNode;
   material.outputNode  = outputNode;
-
-  return material;
-}
-
-// buildMsgColumnMaterial removed — message reveal now uses per-column lock state
-// in the main rain geometry (see aLockState attribute and vLockState varying).
-// Kept as dead stub for tree-shaking; exported name removed from imports in webgpu.js.
-function _removedBuildMsgColumnMaterial(uniforms, atlasTexture) {
-  const {
-    uAtlasGridW, uAtlasGridH, uGlyphCount, uAtlasFieldMode, uAtlasPxRange, uAtlasTextureSize,
-    uColor, uMsgBoost,
-    uMsgRevealProgress, uMsgWaveX, uMsgWaveR,
-    uMsgCascadeMode, uMsgSettleSharpness,
-    uTime,
-  } = uniforms;
-
-  // Per-instance attributes — TSL auto-promotes to interpolated varyings.
-  // All 4 vertices of each instance share the same value so interpolation
-  // produces the correct per-character value in every fragment.
-  const aMsgGlyph = attribute('aMsgGlyph', 'float');
-  const aMsgPhase = attribute('aMsgPhase', 'float');
-
-  // ── Fragment ─────────────────────────────────────────────────────────────
-  // uv() reads the geometry UV (PlaneGeometry: 0→1 in XY) — auto-varying.
-  const outputNode = Fn(() => {
-    const faceUV = uv();
-
-    // ── Cascade wave front ─────────────────────────────────────────────────
-    const isRadial = uMsgCascadeMode.greaterThanEqual(float(0.5))
-      .and(uMsgCascadeMode.lessThan(float(1.5)));
-    const waveGapW   = uMsgWaveX.sub(aMsgPhase);
-    const waveGapR   = uMsgWaveR.sub(aMsgPhase);
-    const waveGapRaw = select(isRadial, waveGapR, waveGapW);
-    const waveGap01  = clamp(waveGapRaw.mul(uMsgSettleSharpness), float(0.0), float(1.0));
-    const wavePast   = step(float(0.0), waveGapRaw);
-
-    // ── Settle amount for this character ──────────────────────────────────
-    const settleAmt = smoothstep(float(0.0), float(0.35), waveGap01).mul(uMsgRevealProgress);
-
-    // ── Scramble then crystallise ──────────────────────────────────────────
-    const changeTick = floor(uTime.mul(15.0));
-    const mutGlyph   = floor(
-      fract(sin(changeTick.mul(17.3).add(aMsgPhase.mul(431.2))).mul(43758.5))
-        .mul(uGlyphCount)
-    );
-    const coin = fract(sin(changeTick.mul(23.7).add(aMsgPhase.mul(891.3))).mul(43758.5));
-
-    const hasTarget  = aMsgGlyph.greaterThanEqual(float(0.0));
-    const useTarget  = coin.lessThan(settleAmt).and(hasTarget);
-    const glyphIdx   = clamp(
-      select(useTarget, aMsgGlyph, mutGlyph),
-      float(0.0),
-      uGlyphCount.sub(1.0),
-    );
-
-    // ── MTSDF atlas sample ────────────────────────────────────────────────
-    const col     = mod(glyphIdx, uAtlasGridW);
-    const row     = floor(glyphIdx.div(uAtlasGridW));
-    const atlasUV = vec2(
-      col.add(faceUV.x).div(uAtlasGridW),
-      row.add(float(1.0).sub(faceUV.y)).div(uAtlasGridH),
-    );
-    const s    = texture(atlasTexture, atlasUV);
-    const msdf = median3(s.r, s.g, s.b);
-    const mtsdfMix = select(uAtlasFieldMode.greaterThan(float(1.5)), float(1.0), float(0.0));
-    const sdfV = mix(msdf, s.a, mtsdfMix);
-    const atlasDx  = vec2(dFdx(atlasUV.x), dFdx(atlasUV.y)).mul(uAtlasTextureSize);
-    const atlasDy  = vec2(dFdy(atlasUV.x), dFdy(atlasUV.y)).mul(uAtlasTextureSize);
-    const atlasPxPerScreenPx = max(length(atlasDx), length(atlasDy));
-    const screenPxRange = max(
-      uAtlasPxRange.div(max(atlasPxPerScreenPx, float(0.0001))),
-      float(1.0)
-    );
-    const aa = float(0.5).div(screenPxRange);
-    const gMask = smoothstep(float(0.5).sub(aa), float(0.5).add(aa), sdfV);
-
-    If(gMask.lessThan(float(0.01)), () => { Discard(); });
-
-    const alpha = gMask.mul(wavePast).mul(uMsgRevealProgress);
-    return vec4(uColor.mul(uMsgBoost), alpha);
-  })();
-
-  // ── Material ──────────────────────────────────────────────────────────────
-  const material = new THREE.MeshBasicNodeMaterial({
-    transparent: true,
-    depthWrite:  false,
-    depthTest:   false,
-    blending:    THREE.NormalBlending,
-    side:        THREE.FrontSide,
-  });
-  material.toneMapped = false;
-  material.outputNode = outputNode;
-  // No vertexNode — Three.js InstancedMesh standard MVP handles positioning.
 
   return material;
 }

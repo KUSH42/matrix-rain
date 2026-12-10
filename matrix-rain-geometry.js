@@ -378,15 +378,6 @@ export function buildGeometry({
     for (let row = 0; row < N_ROWS; row++) headOvershootBuf[c * N_ROWS + row] = ov;
   }
 
-  // aLockState: per-instance (lockY, lockGlyph, lockTime, spawnActive)
-  const lockStateBuf = new Float32Array(total * 4);
-  for (let i = 0; i < total; i++) {
-    lockStateBuf[i * 4 + 0] = -9999;
-    lockStateBuf[i * 4 + 1] = -1;
-    lockStateBuf[i * 4 + 2] = 0;
-    lockStateBuf[i * 4 + 3] = 0;
-  }
-
   const cellMetaIBuf = new THREE.InstancedInterleavedBuffer(cellMetaBuf, 4);
   const clusterMetaBuf = new Float32Array(total * 4);
   for (let i = 0; i < total; i++) {
@@ -411,8 +402,6 @@ export function buildGeometry({
   if (!webglCompat) geom.setAttribute('aClusterCenter', new THREE.InstancedBufferAttribute(clusterCenterBuf, 2));
   geom.setAttribute('aSquadPhase',       new THREE.InstancedBufferAttribute(squadPhaseBuf,       1));
   if (!webglCompat) geom.setAttribute('aHeadOvershoot', new THREE.InstancedBufferAttribute(headOvershootBuf, 1));
-  geom.setAttribute('aLockState',        new THREE.InstancedBufferAttribute(lockStateBuf,        4));
-  if (!webglCompat) geom.setAttribute('aFreezeUntil', new THREE.InstancedBufferAttribute(new Float32Array(total), 1));
   geom.instanceCount = total;
   geom._rawSpeed    = rawSpeedBuf;
   geom._biasedTrail = biasedTrailBuf;

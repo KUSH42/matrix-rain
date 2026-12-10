@@ -1615,16 +1615,6 @@ export function initMatrixRain(element, opts = {}) {
 
   function rebuildGeom() {
     const newGeom = buildGeometry(_geomParams);
-    // Re-attach lock state attribute (reset all locks on geometry rebuild)
-    const newLockData = new Float32Array(newGeom.instanceCount * 4);
-    for (let i = 0; i < newGeom.instanceCount; i++) {
-      newLockData[i * 4 + 0] = -9999;
-      newLockData[i * 4 + 1] = -1;
-    }
-    newGeom.setAttribute('aLockState', new THREE.InstancedBufferAttribute(newLockData, 4));
-    if (!_webglCompat) {
-      newGeom.setAttribute('aFreezeUntil', new THREE.InstancedBufferAttribute(new Float32Array(newGeom.instanceCount), 1)); // B3
-    }
     mesh.geometry.dispose();
     mesh.geometry = newGeom;
     s.geom = newGeom;
