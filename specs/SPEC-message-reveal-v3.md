@@ -94,7 +94,7 @@ grid. This spec places and times the columns instead.
 - Letter size uses the pitch-free height `H0 = 2 · msgDepth · tan(fov/2)` and width
   `W0 = H0 · aspect`. The visible plane width at screen row angle `α` is
   `W0 · cos α / cos(φ + α)`. `Wfit` is the smallest of these values at the block's top and
-  bottom rows (after the shift in §3.4.4). Horizontal fit and `xFrac` use `Wfit`. The `xFrac`
+  bottom edges (after the shift in §3.4.4). Horizontal fit and `xFrac` use `Wfit`. The `xFrac`
   mapping is exact only at `φ = 0`.
 - `anchor: 'world'` (default): the plane stays fixed after show time. Orbiting shows the
   text in perspective; letter order and spacing on the plane do not change.
@@ -140,7 +140,7 @@ the `xFrac` offset `(xFrac − 0.5) · Wfit`. Default `xFrac` 0.5, `yFrac` 0.5.
 - Each character becomes a `cols × rows` bitmap. If every character is ASCII 32–126, all use
   the built-in 5×7 font (`matrix-rain-dotfont.js`); otherwise all use a 12×12 canvas raster
   thresholded at 35 % coverage.
-- Each bitmap column is a lane; a 1-lane gap follows each character. Lanes with no lit dot
+- Each bitmap column is a lane; a 1-lane gap separates adjacent characters in a line. Lanes with no lit dot
   get no writer column.
 - Scale `s = letterHeight · H0 / (rows · rs)`. Default `letterHeight = 0.25` gives `s ≈ 1.0`
   with the 5×7 font at FOV 45° and depth 5, so dots look like ordinary rain cells.
@@ -495,13 +495,13 @@ handle.setMsgTrailBoost(boost, decay);
 
 ## 7. Execution plan
 
-Baseline before T1: run `npm test` and record the result here. From T2 until T5, the old
+Baseline before T1 (2026-12-10, revision `1483c73`): `npm test` passed 132 tests in 4 files. From T2 until T5, the old
 message path is broken (it derives `nRows` from the instance count, which the writer block
 changes); rain without messages must keep working.
 
 | ID | Task | Criteria | Depends | Verification | State |
 |---|---|---|---|---|---|
-| T1 | `matrix-rain-message.js` + `matrix-rain-dotfont.js` with tests | AC-3, AC-4, AC-5, AC-11 | — | `npx vitest run tests/matrix-rain-message.test.js` | pending |
+| T1 | `matrix-rain-message.js` + `matrix-rain-dotfont.js` with tests | AC-3, AC-4, AC-5, AC-11 | — | `npx vitest run tests/matrix-rain-message.test.js` | complete 2026-12-10: 59 tests pass; full suite 191 pass in 5 files; a mutation check of 4 logic changes failed the tests each time. AC-3/AC-4/AC-5 unit parts only; browser parts stay with T5/T7 |
 | T2 | Appended writer block in geometry, `N_ROWS` in `updateFrustumCull`; remove ring reserves; `clampTrailRange`; update `tests/cluster-geometry.test.js` | AC-11 | — | `npm test`; browser: rain unchanged | pending |
 | T3 | TSL uniforms, column data texture, vertex writer branch | — | T1, T2 | Browser: shader compiles on both backends, rain unchanged | pending |
 | T4 | TSL fragment: latch, letter atlas, dot glyphs, erase, fade, backdrop; remove `aLockState` and `aFreezeUntil` from geometry and shader together; remove every shader read of an old uniform (§5 `matrix-rain-tsl.js` row) | — | T3 | Browser: shader compiles on both backends, rain unchanged | pending |
@@ -512,8 +512,12 @@ changes); rain without messages must keep working.
 
 ## 8. Risks and unverified items
 
-- **Unverified**: `textureLoad` on a float `DataTexture` in the vertex stage on the WebGL2
-  backend. Fallback: a half-float texture with times stored relative to a fallback-only uniform
+- **Verified 2026-12-10 (software renderer only)**: `textureLoad` on an RGBA float
+  `DataTexture` in the vertex stage returns exact float32 values (largest relative error
+  4.5e-8 for values 1234.5678, 16777215, −13, 0.00049) on the WebGL2 backend
+  (`forceWebGL: true`) and on the WebGPU backend. Environment: three 0.183.2, puppeteer
+  21.11.0 headless Chrome with SwiftShader; throwaway page, not committed. A hardware GPU check
+  stays with AC-12 (T7). The fallback below is kept only for a hardware failure there. Fallback: a half-float texture with times stored relative to a fallback-only uniform
   `uMsgT0` (= `t0`), each time split into a whole-seconds half and a fraction half (step
   ≤ 0.0005 s). Half-float holds integers exactly only up to 2048, so the fallback supports
   messages up to 2048 s (there `showMessage` shortens `holdDuration` so `tEnd − t0 ≤ 2048` and
