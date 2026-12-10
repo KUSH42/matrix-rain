@@ -33,7 +33,12 @@ import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { makeUniforms, buildGlyphMaterial } from './matrix-rain-tsl.js';
 import { PRESETS } from './matrix-rain-presets.js';
-import { TEXELS_PER_COLUMN } from './matrix-rain-message.js';
+import {
+  TEXELS_PER_COLUMN, DOT_RASTER_SIZE, MESSAGE_DEFAULTS, MESSAGE_OPTION_KEYS,
+  prepareLines, uniqueChars, planeFrame, layoutMessage, buildSchedule, applyRainClear,
+  packColumnData, normalizeSeed,
+} from './matrix-rain-message.js';
+import { hasDotGlyph } from './matrix-rain-dotfont.js';
 import {
   buildHeatPass,
   buildPhosphorPass,
@@ -55,6 +60,7 @@ import {
 import {
   N_ROWS, CELL_W, CELL_H, WORLD_H, MSG_CAPACITY_DEFAULT,
   configureDistanceFieldTexture, loadMSDF, buildGeometry, CameraController, clampTrailRange,
+  clampMsgCapacity,
 } from './matrix-rain-geometry.js';
 import {
   CCP_ART, _CCP_POSES, CCP_SLOGANS,
@@ -78,9 +84,6 @@ import {
   };
 }
 
-// Fractional part — lifted to module scope so _h2js doesn't allocate a new
-// closure on every call (called in O(nCols) loops during message reveal).
-function _fract(x) { return x - Math.floor(x); }
 
 // ── Instance registry ─────────────────────────────────────────────────────
 const _state = new Map();
@@ -137,6 +140,7 @@ export function initMatrixRain(element, opts = {}) {
     crtOpts        = {},
     speedRange     = null,
     trailRange     = null,
+    msgCapacity    = MSG_CAPACITY_DEFAULT,
   } = opts;
 
   let _activeCharSet    = charSet;  // mutable; updated by setCharSet()
@@ -162,7 +166,7 @@ export function initMatrixRain(element, opts = {}) {
     clusterRJitter:    0.20,
     squadSize:         5,
     trailCohesion:     0.7,
-    msgCapacity:       MSG_CAPACITY_DEFAULT,
+    msgCapacity:       clampMsgCapacity(msgCapacity),
     webglCompat: true,
   };
   let _webglCompat = true;
@@ -487,43 +491,9 @@ export function initMatrixRain(element, opts = {}) {
     return pipeline;
   }
 
-  // ── Message reveal state ──────────────────────────────────────────────
-  let msgState        = 'idle';  // 'idle' | 'revealing' | 'holding' | 'fading'
-  let msgHoldDuration = 0;       // hold duration in seconds
-  let msgHoldEnd      = 0;       // absolute timestamp when hold ends
-  let msgFadeSpeed    = 0;       // progress units per second (1/fadeDuration)
-  let msgFadeStart    = 0;       // absolute timestamp when fading began (for stagger)
-  let msgRevealEnd         = 0;    // absolute timestamp when reveal phase ends
-  let msgRevealFallbackT   = 0;    // timestamp for fallback spawn (92% of revealDuration — last resort)
-  let msgTolMultMin        = 4;    // hitbox multiplier at reveal start
-  let msgTolMultMax        = 18;   // hitbox multiplier at reveal end
-  let msgTolMinScale       = 1.3;  // minimum aScale floor for tolerance
-  let msgRevealStart       = 0;    // absolute timestamp when reveal began
-
-  // Per-reveal slot/column state (reset on each showMessage)
-  let _msgSlots        = [];      // charSlots[]: { xCenter, xHalf, glyph, claimed, colIdx }
-  let _msgClaimedCount = 0;       // how many slots are claimed (avoids O(n) .every each frame)
-  let _msgWorldYs      = [];      // world Y per line (1-element for single-line messages)
-  let _msgUVToLocalX   = 0;       // world units per horizontal screen UV, set at showMessage time
-  let _msgUVToLocalY   = 0;       // world units per vertical screen UV, set at showMessage time
-  let _msgTrackCamera  = false;   // true = per-tick camera-Y tracking (Change 4)
-  let _msgCamY0        = 0;       // camera.y at showMessage call time (Change 4)
-  let _msgLockedCols   = new Set(); // column indices currently locked
-  let _msgSpawnCols    = new Map(); // colIdx → worldY: columns with spawnActive=1 (force-render)
-  let _msgAssigned     = new Map(); // colIdx → slotIdx: columns assigned but not yet locked
-  // Round 2 improvements
-  let _msgAspect0         = 1;       // D1: canvas aspect at showMessage time; updated on resize during reveal
-  let _msgOnHold          = null;    // C1: callback fired at revealing→holding transition
-  let _msgOnComplete      = null;    // C1: callback fired after fading completes (at end of _clearAllLocks)
-  let _msgExitGlitch      = false;   // B2: fire glitch at hold→fading transition
-  let _msgExitGlitchIntensity = 0.8; // B2: glitch peak intensity
-  let _msgExitGlitchDuration  = 0.3; // B2: glitch duration in seconds
-  let _msgFadeSpread      = 0;       // B1: stagger window in seconds (0=all fade together)
-  let _msgFadeDir         = 'left';  // B1: 'left'|'right'|'center-out'|'random'
-  let _msgFadeDuration    = 1.0;     // B1: mirrors fadeDuration at showMessage time
-  let _msgFreezeTrailDuration = 0;   // B3: seconds to hold trail after fade completes (0=off)
-  let _msgQueue           = [];      // C2: queued messages [{text, opts}]
-  let _msgReserveScreenXs = null;    // D3: Float32Array of pre-projected reserve-column screen Xs
+  // ── Message writer state (SPEC-message-reveal-v3 §3.9) ─────────────
+  let _msg      = null;   // active message, null while idle
+  let _msgQueue = [];     // [{ text, opts }] waiting for idle
 
   // ── CCP easter egg state ───────────────────────────────────────────────
   let _ccpActive      = false;
@@ -541,8 +511,6 @@ export function initMatrixRain(element, opts = {}) {
   let _ccpRainOverride = true;
   let _currentCharSet  = charSet;  // tracks active charset name; updated in setCharSet()
   let _ccpSloganActive = true;
-  let _ccpSloganTimer  = null;
-  let _ccpSloganIdx    = 0;
   let _ccpExtraMeshes  = [];      // flag + Tiananmen panel meshes
 
   // ── Mossad easter egg state ────────────────────────────────────────────
@@ -558,7 +526,6 @@ export function initMatrixRain(element, opts = {}) {
   let _mossadOrbitAngle      = 0.0;
   let _mossadRainOverride    = true;
   let _mossadSaved           = null;    // { colorR/G/B, color2R/G/B, charSet, vignette, aberration }
-  let _mossadSloganIdx       = 0;
   let _mossadAudioEnabled    = false;
   let _mossadCounterInterval = null;
 
@@ -584,9 +551,12 @@ export function initMatrixRain(element, opts = {}) {
   let _spawnWaveAnim  = null;  // { startTime, endTime, startFront, endFront, easing } or null
   let _scanAnim       = null;  // { state:'sweeping'|'dissolving', startTime, endTime, sweepSpeed, dissolveTime } or null
 
-  // Scratch objects reused across ticks — avoids per-tick allocations in the message state machine
+  // Scratch objects reused across ticks by the message plane and backdrop rectangle
   const _msgTv    = new THREE.Vector4();
-  const _msgVpMat = new THREE.Matrix4();
+  const _msgPos   = new THREE.Vector3();
+  const _msgDir   = new THREE.Vector3();
+  const _msgFwd   = new THREE.Vector3();
+  const _msgRight = new THREE.Vector3();
 
   // syncCamera reference — assigned to state after state object is created
   let activeSyncCamera = syncCamera;
@@ -707,385 +677,7 @@ export function initMatrixRain(element, opts = {}) {
       }
     }
 
-    // ── Message state machine ────────────────────────────────────────────
-    if (msgState !== 'idle') {
-      const geomNow  = mesh.geometry;
-      const lockAttr = geomNow.getAttribute('aLockState');
-      const colAAttr = geomNow.getAttribute('aColA');
-      const colBAttr = geomNow.getAttribute('aColB');
-      const nCols    = _geomParams.nCols;
-      const nRows    = geomNow.instanceCount / nCols;
-      const lockData = lockAttr?.array;
-      const colABuf  = colAAttr?.array;
-      const colBBuf  = colBAttr?.array;
-
-      // D1: Resize resilience — recompute UV-to-world scale if canvas aspect changed.
-      const currentAspect = renderer.domElement.width / renderer.domElement.height;
-      if (Math.abs(currentAspect - _msgAspect0) > 1e-3) {
-        const wH = uniforms.uWorldH.value;
-        _msgUVToLocalX = wH * currentAspect;
-        _msgAspect0    = currentAspect;
-      }
-
-      if (msgState === 'revealing') {
-        let lockDirty = false;
-        let colBDirty = false;
-
-        // Reserve-column boundary — slots recruitment and spawn-below both stay below this
-        const reserveStart = geomNow._reservePool?.reserveStart ?? nCols;
-
-        // D3: Populate reserve screen-X cache once per revealing tick (avoids per-slot re-projection).
-        if (_msgReserveScreenXs && colABuf) {
-          camera.updateMatrixWorld();
-          _msgVpMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-          const midWorldY = _msgWorldYs.length > 0
-            ? (_msgWorldYs[0] + _msgWorldYs[_msgWorldYs.length - 1]) / 2
-            : 0;
-          for (let c = 0; c < reserveStart; c++) {
-            const base = c * nRows * 4;
-            const wx   = colABuf[base + 0] + uniforms.uColumnOffset.value.x;
-            const wz   = colABuf[base + 1] + uniforms.uColumnOffset.value.y;
-            _msgTv.set(wx, midWorldY, wz, 1.0).applyMatrix4(_msgVpMat);
-            _msgReserveScreenXs[c] = _msgTv.w > 0 ? (_msgTv.x / _msgTv.w) * 0.5 + 0.5 : -999;
-          }
-        }
-
-        // _msgVpMat was already updated in the D3 cache block above (or by the previous branch).
-        // If _msgReserveScreenXs was null (e.g. legacy call path), rebuild VP matrix here.
-        if (!_msgReserveScreenXs) {
-          camera.updateMatrixWorld();
-          _msgVpMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-        }
-
-        for (let si = 0; si < _msgSlots.length; si++) {
-          const slot = _msgSlots[si];
-          if (slot.claimed) continue;
-
-          // A1: Skip slot if it's not yet eligible for fallback/reserve based on cascadeDir delay.
-          if (t < msgRevealStart + (slot.revealDelay ?? 0)) continue;
-
-          // ── Recruit a column for unassigned slots every tick ──────────
-          // Try reserve pool first; fall back to nearest non-reserve column.
-          if (slot.colIdx < 0) {
-            const lineSlots = _msgSlots.filter(s => s.lineIdx === slot.lineIdx);
-            const slotLineIdx = lineSlots.indexOf(slot);
-            const reserveMatch = _claimReserve(geomNow._reservePool, slot.screenX, slot.worldY,
-              colABuf, nRows, _msgVpMat, screenX => _slotCanUseColumnScreenX(lineSlots, slotLineIdx, screenX));
-            if (reserveMatch) {
-              const bestCol = reserveMatch.c;
-              const newYOff = _yOffForHead(colABuf, colBBuf, nRows, bestCol, slot.worldY, t);
-              for (let r = 0; r < nRows; r++) colBBuf[(bestCol * nRows + r) * 4] = newYOff;
-              colBDirty = true;
-              _assignMsgSlotColumn(slot, bestCol, reserveMatch.screenX);
-              // spawnActive=1 keeps reserve visible regardless of density/frustum cull
-              _writeLockRows(lockData, nRows, bestCol, slot.worldY, slot.glyph, 0, 1);
-              lockDirty = true;
-            } else {
-              // Pool exhausted — fall back to nearest non-reserve column
-              const bounds = _neighborAssignedBounds(lineSlots, slotLineIdx);
-              let bestDist = Infinity;
-              bestCol = -1;
-              let bestScreenX = slot.screenX;
-              const revThresh = 1.0 - uniforms.uReverseChance.value;
-              for (let c = 0; c < reserveStart; c++) {
-                if (_msgLockedCols.has(c) || _msgAssigned.has(c) || _msgSpawnCols.has(c)) continue;
-                if (_h2js(c * 0.23, 0.69) >= revThresh) continue;  // skip reversed columns
-                const base = c * nRows * 4;
-                const wx   = colABuf[base + 0] + uniforms.uColumnOffset.value.x;
-                const wz   = colABuf[base + 1] + uniforms.uColumnOffset.value.y;
-                _msgTv.set(wx, slot.worldY, wz, 1.0).applyMatrix4(_msgVpMat);
-                if (_msgTv.w <= 0) continue;
-                const sx   = (_msgTv.x / _msgTv.w + 1.0) * 0.5;
-                if (sx <= bounds.left + 1e-4 || sx >= bounds.right - 1e-4) continue;
-                if (!_slotCanUseColumnScreenX(lineSlots, slotLineIdx, sx)) continue;
-                const dist = Math.abs(sx - slot.screenX);
-                if (dist < bestDist) { bestDist = dist; bestCol = c; bestScreenX = sx; }
-              }
-              if (bestCol >= 0) {
-                _assignMsgSlotColumn(slot, bestCol, bestScreenX);
-                _writeLockRows(lockData, nRows, bestCol, slot.worldY, slot.glyph, 0, 0);
-                lockDirty = true;
-              }
-            }
-          }
-
-          // ── Force-lock assigned columns that haven't locked by fallback time ──
-          // A1: Also gate on per-slot revealDelay so cascade order is respected.
-          if (slot.colIdx >= 0 && t >= msgRevealFallbackT && !slot.fallbackTriggered && lockData
-              && t >= msgRevealStart + (slot.revealDelay ?? 0)) {
-            slot.fallbackTriggered = true;
-            const tgtY      = slot.worldY;
-            const base0     = slot.colIdx * nRows * 4;
-            const sc0       = colBBuf[base0 + 1];
-            const cs0       = uniforms.uCellH.value * sc0 * 1.85;
-            const headRange = nRows * cs0;
-            const cp0       = colBBuf[base0] + uniforms.uWorldH.value * 0.5 - tgtY;
-            if (cp0 < 0 || cp0 >= headRange) {
-              const cpW  = ((cp0 % headRange) + headRange) % headRange;
-              const yOff = tgtY - uniforms.uWorldH.value * 0.5 + cpW;
-              for (let r = 0; r < nRows; r++) colBBuf[(slot.colIdx * nRows + r) * 4] = yOff;
-              colBDirty = true;
-            }
-            uniforms.uMsgRevealActive.value = 1.0;
-            _writeLockRows(lockData, nRows, slot.colIdx, tgtY, slot.glyph, t, 0);
-            lockDirty = true;
-            slot.claimed = true;
-            _msgClaimedCount++;
-            _msgLockedCols.add(slot.colIdx);
-            _msgAssigned.delete(slot.colIdx);
-            // Clear other columns assigned to the same slot
-            for (const [oc, os] of [..._msgAssigned]) {
-              if (os === si) {
-                _writeLockRows(lockData, nRows, oc, -9999, -1, 0, 0);
-                _msgAssigned.delete(oc);
-                lockDirty = true;
-              }
-            }
-          }
-        }
-
-        // ── Check assigned columns for head lock ──────────────────────────
-        // Snapshot keys to allow safe deletion during iteration
-        for (const [colIdx, slotIdx] of [..._msgAssigned]) {
-          const slot = _msgSlots[slotIdx];
-          if (slot.claimed) { _msgAssigned.delete(colIdx); continue; }
-          const headY    = _headYjs(colABuf, colBBuf, nRows, colIdx, t);
-          const aScale   = colBBuf[colIdx * nRows * 4 + 1];
-          const revealProgress = msgRevealEnd > msgRevealStart
-            ? Math.min(1, (t - msgRevealStart) / (msgRevealEnd - msgRevealStart))
-            : 1;
-          const tolMult  = msgTolMultMin + (msgTolMultMax - msgTolMultMin) * revealProgress;
-          const tol      = uniforms.uCellH.value * Math.max(aScale, msgTolMinScale) * 1.85 * tolMult;
-          // D2: Velocity-aware tolerance — prevent fast columns from skipping over the window.
-          const colSpeed = colABuf[colIdx * nRows * 4 + 2];  // aColA.z = speed
-          const maxDisp  = colSpeed * uniforms.uSpeedMul.value * dt;
-          const dynTol   = Math.max(tol, maxDisp * 1.5);
-          if (Math.abs(headY - slot.worldY) < dynTol) {
-            // _yOffForHead can produce cp ≥ nRows*cellStep (~53% chance),
-            // placing the lock-head row index out of range → no bright glyph appears at lockY.
-            // Wrap cp to [0, nRows*cellStep) so the lock-head row is always valid.
-            // Applies to all columns (reserve and non-reserve fallback alike).
-            {
-              const base0    = colIdx * nRows * 4;
-              const sc0      = colBBuf[base0 + 1];
-              const cs0      = uniforms.uCellH.value * sc0 * 1.85;
-              const headRange = nRows * cs0;
-              const aYOff0   = colBBuf[base0];
-              const cp0      = aYOff0 + uniforms.uWorldH.value * 0.5 - slot.worldY;
-              if (cp0 < 0 || cp0 >= headRange) {
-                const cpW  = ((cp0 % headRange) + headRange) % headRange;
-                const yOff = slot.worldY - uniforms.uWorldH.value * 0.5 + cpW;
-                for (let r = 0; r < nRows; r++) colBBuf[(colIdx * nRows + r) * 4] = yOff;
-                colBDirty = true;
-              }
-            }
-            // Activate band suppression on first actual glyph lock (not on trigger, to avoid
-            // a blank black bar during the approach phase before any glyphs have locked).
-            uniforms.uMsgRevealActive.value = 1.0;
-            // Lock this column
-            _writeLockRows(lockData, nRows, colIdx, slot.worldY, slot.glyph, t, 0);
-            lockDirty = true;
-            slot.claimed = true;
-            _msgClaimedCount++;
-            _msgLockedCols.add(colIdx);
-            _msgAssigned.delete(colIdx);
-
-            // Clear other columns assigned to this same slot
-            for (const [oc, os] of [..._msgAssigned]) {
-              if (os === slotIdx) {
-                _writeLockRows(lockData, nRows, oc, -9999, -1, 0, 0);
-                _msgAssigned.delete(oc);
-                lockDirty = true;
-              }
-            }
-
-            // Spawn-below: saturating scan — spawn up to SPAWN_CAP columns within slot X range
-            if (lockData) {
-              const wx0          = colABuf[colIdx * nRows * 4 + 0] + uniforms.uColumnOffset.value.x;
-              const aScl         = colBBuf[colIdx * nRows * 4 + 1];
-              const cs           = uniforms.uCellH.value * aScl * 1.85;
-              const tgt          = slot.worldY - 1.5 * cs;
-              const SPAWN_CAP    = 4;
-              const slotHalf     = slot.halfUV * _msgUVToLocalX;
-              const revThresh    = 1.0 - uniforms.uReverseChance.value;
-              const spawnCandidates = [];
-              for (let sc = 0; sc < reserveStart; sc++) {
-                if (_msgLockedCols.has(sc) || _msgAssigned.has(sc) || _msgSpawnCols.has(sc)) continue;
-                if (_h2js(sc * 0.23, 0.69) >= revThresh) continue;
-                const scWx = colABuf[sc * nRows * 4 + 0] + uniforms.uColumnOffset.value.x;
-                if (Math.abs(scWx - wx0) > slotHalf + 0.1) continue;
-                const isDensityCulled = _h2js(sc * 0.137 + 0.5, 42.7) > uniforms.uDensity.value;
-                spawnCandidates.push({ sc, dist: Math.abs(scWx - wx0), isDensityCulled });
-              }
-              spawnCandidates.sort((a, b) => {
-                if (a.isDensityCulled !== b.isDensityCulled) return a.isDensityCulled ? -1 : 1;
-                return a.dist - b.dist;
-              });
-              let spawned = 0;
-              for (const { sc } of spawnCandidates) {
-                if (spawned >= SPAWN_CAP) break;
-                const newY = _yOffForHead(colABuf, colBBuf, nRows, sc, tgt, t);
-                for (let r = 0; r < nRows; r++) colBBuf[(sc * nRows + r) * 4] = newY;
-                colBDirty = true;
-                _writeLockRows(lockData, nRows, sc, -9999, -1, 0, 1);  // spawnActive=1
-                _msgSpawnCols.set(sc, slot.worldY);
-                lockDirty = true;
-                spawned++;
-              }
-            }
-          }
-        }
-
-        // Expire spawn-below columns that have completed one cycle (snapshot for safe deletion)
-        for (const [c, spawnWorldY] of [..._msgSpawnCols]) {
-          const headY = _headYjs(colABuf, colBBuf, nRows, c, t);
-          if (headY < spawnWorldY - uniforms.uWorldH.value) {
-            _writeLockRows(lockData, nRows, c, -9999, -1, 0, 0);
-            _msgSpawnCols.delete(c);
-            lockDirty = true;
-          }
-        }
-
-        if (lockDirty && lockAttr) lockAttr.needsUpdate = true;
-        if (colBDirty && colBAttr) colBAttr.needsUpdate = true;
-
-        // Transition to holding when all slots claimed or timer expired
-        if (_msgClaimedCount >= _msgSlots.length || t >= msgRevealEnd) {
-          // Force-lock any slots that slipped through (e.g. assigned after fallback tick,
-          // or fallback fired but slot was claimed concurrently).
-          if (_msgAssigned.size > 0 && lockData) {
-            let lkDirty = false, cbDirty = false;
-            for (const [colIdx, slotIdx] of [..._msgAssigned]) {
-              const slt = _msgSlots[slotIdx];
-              if (slt.claimed) { _msgAssigned.delete(colIdx); continue; }
-              const tgtY      = slt.worldY;
-              const base0     = colIdx * nRows * 4;
-              const sc0       = colBBuf[base0 + 1];
-              const cs0       = uniforms.uCellH.value * sc0 * 1.85;
-              const headRange = nRows * cs0;
-              const cp0       = colBBuf[base0] + uniforms.uWorldH.value * 0.5 - tgtY;
-              if (cp0 < 0 || cp0 >= headRange) {
-                const cpW  = ((cp0 % headRange) + headRange) % headRange;
-                const yOff = tgtY - uniforms.uWorldH.value * 0.5 + cpW;
-                for (let r = 0; r < nRows; r++) colBBuf[(colIdx * nRows + r) * 4] = yOff;
-                cbDirty = true;
-              }
-              uniforms.uMsgRevealActive.value = 1.0;
-              _writeLockRows(lockData, nRows, colIdx, tgtY, slt.glyph, t, 0);
-              lkDirty = true;
-              slt.claimed = true;
-              _msgClaimedCount++;
-              _msgLockedCols.add(colIdx);
-              _msgAssigned.delete(colIdx);
-            }
-            if (lkDirty && lockAttr) lockAttr.needsUpdate = true;
-            if (cbDirty && colBAttr) colBAttr.needsUpdate = true;
-          }
-          msgState  = 'holding';
-          msgHoldEnd = t + msgHoldDuration;
-          // C1: onHold callback — fires once at revealing→holding
-          if (_msgOnHold) { const cb = _msgOnHold; _msgOnHold = null; cb(); }
-        }
-
-      } else if (msgState === 'holding') {
-        // Expire any spawn-below columns
-        if (_msgSpawnCols.size && lockData) {
-          let dirty = false;
-          for (const [c, spawnWorldY] of [..._msgSpawnCols]) {
-            const headY = _headYjs(colABuf, colBBuf, nRows, c, t);
-            if (headY < spawnWorldY - uniforms.uWorldH.value) {
-              _writeLockRows(lockData, nRows, c, -9999, -1, 0, 0);
-              _msgSpawnCols.delete(c);
-              dirty = true;
-            }
-          }
-          if (dirty && lockAttr) lockAttr.needsUpdate = true;
-        }
-        if (t >= msgHoldEnd) {
-          msgState = 'fading';
-          msgFadeStart = t;
-          uniforms.uMsgRevealActive.value = 0;
-
-          // B2: Exit glitch at hold→fading transition
-          if (_msgExitGlitch) _doGlitch(_msgExitGlitchIntensity, _msgExitGlitchDuration);
-
-          // B1: Write per-column fade offsets into aLockState.w for staggered fade.
-          if (_msgFadeSpread > 0 && lockData) {
-            const fadeable = _msgSlots.filter(s => s.claimed && s.colIdx >= 0);
-            const fxs   = fadeable.map(s => s.screenX);
-            const xMin_ = Math.min(...fxs);
-            const xMax_ = Math.max(...fxs);
-            for (const slot of fadeable) {
-              const xFrac = (slot.screenX - xMin_) / (xMax_ - xMin_ || 1);
-              let orderT = 0;
-              switch (_msgFadeDir) {
-                case 'left':       orderT = xFrac; break;
-                case 'right':      orderT = 1 - xFrac; break;
-                case 'center-out': orderT = Math.abs(xFrac - 0.5) * 2; break;
-                case 'random':     orderT = Math.random(); break;
-                default:           orderT = 0;
-              }
-              const offset = orderT * Math.min(_msgFadeSpread, _msgFadeDuration * 0.9);
-              const c = slot.colIdx;
-              for (let r = 0; r < nRows; r++) lockData[(c * nRows + r) * 4 + 3] = offset;
-            }
-            if (lockAttr) lockAttr.needsUpdate = true;
-          }
-          // B1: set fade uniforms
-          uniforms.uMsgFadeStart.value    = t;
-          uniforms.uMsgFadeDuration.value = _msgFadeDuration;
-          uniforms.uMsgFading.value       = 1.0;
-        }
-
-      } else if (msgState === 'fading') {
-        const fadeT = Math.min(1.0, (t - msgFadeStart) * msgFadeSpeed);
-
-        // B1: per-column fade is driven by uMsgFadeStart/uMsgFadeDuration in the shader.
-        // Keep uMsgRevealProgress=1.0 during staggered fade (shader ignores it when uMsgFading=1).
-        // For legacy (no stagger), still drive the global uniform so the original path works.
-        if (uniforms.uMsgFading.value < 0.5) {
-          uniforms.uMsgRevealProgress.value = 1.0 - fadeT;
-        }
-
-        // Expire any lingering spawn-below columns
-        let lockDirty = false;
-        for (const [c, spawnWorldY] of [..._msgSpawnCols]) {
-          const headY = _headYjs(colABuf, colBBuf, nRows, c, t);
-          if (headY < spawnWorldY - uniforms.uWorldH.value) {
-            _writeLockRows(lockData, nRows, c, -9999, -1, 0, 0);
-            _msgSpawnCols.delete(c);
-            lockDirty = true;
-          }
-        }
-        if (lockDirty && lockAttr) lockAttr.needsUpdate = true;
-
-        // Release all locks once glyphs are fully invisible
-        if (fadeT >= 1.0) _clearAllLocks(true);
-      }
-
-      // ── Camera-Y tracking (runs for all active states when trackCamera=true) ──
-      if (_msgTrackCamera && lockData) {
-        const camDeltaY = camera.position.y - _msgCamY0;
-        if (Math.abs(camDeltaY) > 1e-5) {
-          for (let li = 0; li < _msgWorldYs.length; li++) _msgWorldYs[li] += camDeltaY;
-          for (const slot of _msgSlots) slot.worldY += camDeltaY;
-          _msgCamY0 = camera.position.y;
-
-          let trackDirty = false;
-          for (const slot of _msgSlots) {
-            if (!slot.claimed || slot.colIdx < 0) continue;
-            const lockY = slot.worldY;
-            for (let r = 0; r < nRows; r++) lockData[(slot.colIdx * nRows + r) * 4 + 0] = lockY;
-            trackDirty = true;
-          }
-          if (trackDirty && lockAttr) lockAttr.needsUpdate = true;
-
-          const topY = _msgWorldYs[0];
-          const botY = _msgWorldYs[_msgWorldYs.length - 1];
-          uniforms.uMsgRevealY.value = (topY + botY) / 2;
-        }
-      }
-    }
+    _msgTick();
 
     // ── CCP mode panel animation ──────────────────────────────────────────
     if (_ccpFadeDir !== 0 || _ccpPanels.length > 0 || _ccpExtraMeshes.length > 0) {
@@ -1302,275 +894,311 @@ export function initMatrixRain(element, opts = {}) {
     });
   });
 
-  // ── Message lock-state helpers ────────────────────────────────────────
-  // JS-side replication of the GPU h2 hash (used for density culling check).
-  function _h2js(vx, vy) {
-    let sx = _fract(vx * 0.1031);
-    let sy = _fract(vy * 0.1030);
-    const d = sx * (sy + 33.33) + sy * (sx + 33.33);
-    sx += d; sy += d;
-    return _fract((sx + sy) * sx);
+  // ── Message writer columns (SPEC-message-reveal-v3 §3.3–§3.10) ────────
+  const _msgAtlasIdle  = uniforms.uMsgAtlas.value;   // 1×1 transparent placeholder (§3.7)
+  const LETTER_CELL_PX = 128;                        // letter atlas cell height, px (§3.7)
+
+  // Draw the unique characters into a letter atlas grid: white on transparent (§3.7).
+  function _buildLetterAtlas(chars, font) {
+    const cellW  = Math.round(LETTER_CELL_PX * uniforms.uCellW.value / uniforms.uCellH.value);
+    const cols   = Math.max(1, Math.ceil(Math.sqrt(chars.length)));
+    const rows   = Math.max(1, Math.ceil(chars.length / cols));
+    const canvas = document.createElement('canvas');
+    canvas.width  = cols * cellW;
+    canvas.height = rows * LETTER_CELL_PX;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('matrix-rain: showMessage — 2D canvas context unavailable');
+    ctx.font = font;
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const advances = new Map();
+    chars.forEach((ch, i) => {
+      advances.set(ch, ctx.measureText(ch).width);
+      ctx.fillText(ch, (i % cols + 0.5) * cellW, (Math.floor(i / cols) + 0.5) * LETTER_CELL_PX);
+    });
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.flipY = false;                                // shader uses the rain atlas cell mapping
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = true;
+    return { tex, advances, cols, rows };
   }
 
-  // Write lock data to all N_ROWS entries of column c in the aLockState buffer.
-  function _writeLockRows(lockData, nRows, c, lockY, lockGlyph, lockTime, spawnActive) {
-    for (let r = 0; r < nRows; r++) {
-      const i4 = (c * nRows + r) * 4;
-      lockData[i4 + 0] = lockY;
-      lockData[i4 + 1] = lockGlyph;
-      lockData[i4 + 2] = lockTime;
-      lockData[i4 + 3] = spawnActive;
-    }
-  }
-
-  // B3: Write freeze-until timestamp to all nRows entries of column c in an aFreezeUntil buffer.
-  function _writeFreezeUntilRows(buf, nRows, c, val) {
-    for (let r = 0; r < nRows; r++) buf[c * nRows + r] = val;
-  }
-
-  function _assignMsgSlotColumn(slot, colIdx, screenX) {
-    slot.colIdx = colIdx;
-    slot.assignedScreenX = screenX;
-    _msgAssigned.set(colIdx, slot.slotIdx);
-  }
-
-  function _projectVisibleColumnsAtWorldY(worldY, colABuf, nRows, reserveStart, vpMat) {
-    const colScreen = [];
-    for (let c = 0; c < reserveStart; c++) {
-      const base = c * nRows * 4;
-      const wx   = colABuf[base + 0] + uniforms.uColumnOffset.value.x;
-      const wz   = colABuf[base + 1] + uniforms.uColumnOffset.value.y;
-      const revHash = _h2js(c * 0.23, 0.69);
-      if (revHash >= 1.0 - uniforms.uReverseChance.value) continue;
-      const densHash = _h2js(c * 0.137 + 0.5, 42.7);
-      if (densHash > uniforms.uDensity.value) continue;
-      _msgTv.set(wx, worldY, wz, 1.0).applyMatrix4(vpMat);
-      if (_msgTv.w <= 0) continue;
-      const ndcX = _msgTv.x / _msgTv.w;
-      if (ndcX < -1.2 || ndcX > 1.2) continue;
-      colScreen.push({ c, screenX: (ndcX + 1.0) * 0.5 });
-    }
-    colScreen.sort((a, b) => a.screenX - b.screenX);
-    return colScreen;
-  }
-
-  // Compute the aYOff value that places column c's head at targetWorldY at time t.
-  // Mirrors the JS-side head-Y approximation used throughout the message reveal system.
-  function _yOffForHead(colABuf, colBBuf, nRows, c, targetWorldY, t) {
-    const base = c * nRows * 4;
-    const spd  = colABuf[base + 2];
-    const seed = colABuf[base + 3];
-    const sc   = colBBuf[base + 1];
-    const cs   = uniforms.uCellH.value * sc * 1.85;
-    const ch   = uniforms.uWorldH.value + nRows * cs;
-    const cp   = ((t * spd * Math.max(0.01, uniforms.uSpeedMul.value) + seed * ch) % ch + ch) % ch;
-    return targetWorldY - uniforms.uWorldH.value / 2 + cp;
-  }
-
-  // Claim the best-matching free reserve column for a message slot.
-  // "Best" = closest by screen X projection to slotScreenX. Returns colIdx or -1 if pool empty.
-  // Caller must call _writeLockRows to set spawnActive=1.
-  function _claimReserve(pool, slotScreenX, worldY, colABuf, nRows, vpMat, acceptScreenX = null) {
-    if (!pool || pool.free.length === 0) return null;
-    let bestDist = Infinity, bestFreeIdx = -1;
-    let bestScreenX = 0;
-    for (let fi = 0; fi < pool.free.length; fi++) {
-      const c    = pool.free[fi];
-      const base = c * nRows * 4;
-      const wx   = colABuf[base];
-      const wz   = colABuf[base + 1];
-      _msgTv.set(wx, worldY, wz, 1.0).applyMatrix4(vpMat);
-      if (_msgTv.w <= 0) continue;
-      const sx   = (_msgTv.x / _msgTv.w + 1.0) * 0.5;
-      if (acceptScreenX && !acceptScreenX(sx)) continue;
-      const dist = Math.abs(sx - slotScreenX);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestFreeIdx = fi;
-        bestScreenX = sx;
-      }
-    }
-    if (bestFreeIdx < 0) return null;
-    const c = pool.free.splice(bestFreeIdx, 1)[0];
-    pool.used.add(c);
-    // spawnActive=1 is written by the caller's _writeLockRows — no need to write here
-    return { c, screenX: bestScreenX };
-  }
-
-  // Assign columns to message slots while preserving left-to-right order.
-  // Use a monotonic greedy pass rather than a strict global matcher so sparse
-  // coverage still assigns most letters instead of dropping the whole line.
-  function _assignOrderedLineSlots(lineSlots, usedCols, colScreen, maxDist = 0.18) {
-    if (lineSlots.length === 0) return;
-    let prevScreenX = -Infinity;
-    for (let slotIdx = 0; slotIdx < lineSlots.length; slotIdx++) {
-      const slot = lineSlots[slotIdx];
-      const candidates = [];
-      for (const cs of colScreen) {
-        if (usedCols.has(cs.c)) continue;
-        if (cs.screenX <= prevScreenX + 1e-4) continue;
-        const d = Math.abs(cs.screenX - slot.screenX);
-        if (d > maxDist) continue;
-        if (!_slotCanUseColumnScreenX(lineSlots, slotIdx, cs.screenX)) continue;
-        candidates.push({ cs, d });
-      }
-      candidates.sort((a, b) => a.d - b.d);
-      const pickSpan = Math.min(candidates.length, 3);
-      const pickIdx = pickSpan > 1 ? Math.min(pickSpan - 1, Math.floor((slot.pickBias ?? 0) * pickSpan)) : 0;
-      const best = candidates[pickIdx]?.cs ?? null;
-      if (best) {
-        _assignMsgSlotColumn(slot, best.c, best.screenX);
-        usedCols.add(best.c);
-        prevScreenX = best.screenX;
-      }
-    }
-  }
-
-  function _slotCanUseColumnScreenX(lineSlots, slotIdx, screenX) {
-    const slot = lineSlots[slotIdx];
-    const minGapSelf = Math.max(0.012, slot.halfUV * 0.55);
-
-    for (let i = slotIdx - 1; i >= 0; i--) {
-      const other = lineSlots[i];
-      if (other.colIdx < 0 || other.assignedScreenX === undefined) continue;
-      const minGap = Math.max(minGapSelf, other.halfUV * 0.55, (slot.halfUV + other.halfUV) * 0.45);
-      if (screenX <= other.assignedScreenX + minGap) return false;
-      break;
-    }
-
-    for (let i = slotIdx + 1; i < lineSlots.length; i++) {
-      const other = lineSlots[i];
-      if (other.colIdx < 0 || other.assignedScreenX === undefined) continue;
-      const minGap = Math.max(minGapSelf, other.halfUV * 0.55, (slot.halfUV + other.halfUV) * 0.45);
-      if (screenX >= other.assignedScreenX - minGap) return false;
-      break;
-    }
-
-    return true;
-  }
-
-  function _neighborAssignedBounds(slots, slotIdx) {
-    let left = -Infinity;
-    let right = Infinity;
-    for (let i = slotIdx - 1; i >= 0; i--) {
-      const sx = slots[i].assignedScreenX;
-      if (slots[i].colIdx >= 0 && Number.isFinite(sx)) { left = sx; break; }
-    }
-    for (let i = slotIdx + 1; i < slots.length; i++) {
-      const sx = slots[i].assignedScreenX;
-      if (slots[i].colIdx >= 0 && Number.isFinite(sx)) { right = sx; break; }
-    }
-    return { left, right };
-  }
-
-  // Release a reserve column: restore its aYOff and clear lock state.
-  function _releaseReserve(pool, colIdx, colBBuf, lockData, colBAttr, lockAttr, nRows) {
-    if (!pool) return;
-    const origIdx  = colIdx - pool.reserveStart;
-    const origYOff = pool.origYOff[origIdx];
-    const base     = colIdx * nRows;
-    for (let r = 0; r < nRows; r++) {
-      colBBuf[(base + r) * 4]      = origYOff;
-      lockData[(base + r) * 4 + 0] = -9999;
-      lockData[(base + r) * 4 + 1] = -1;
-      lockData[(base + r) * 4 + 2] = 0;
-      lockData[(base + r) * 4 + 3] = 0;
-    }
-    colBAttr.needsUpdate  = true;
-    lockAttr.needsUpdate  = true;
-    pool.used.delete(colIdx);
-    pool.free.push(colIdx);
-  }
-
-  // Clear all active locks and spawn-active flags; optionally reset state machine to idle.
-  function _clearAllLocks(resetState = false) {
-    const geomNow  = mesh.geometry;
-    const lockAttr = geomNow.getAttribute('aLockState');
-    const lockData = lockAttr?.array;
-    const nRows    = geomNow.instanceCount / _geomParams.nCols;
-
-    // B3: Write freeze expiry to locked columns BEFORE clearing lock data.
-    // aFreezeUntil is a separate attribute; fetch fresh to survive rebuildGeom().
-    if (_msgFreezeTrailDuration > 0) {
-      const freezeAttr     = geomNow.getAttribute('aFreezeUntil');
-      const freezeUntilBuf = freezeAttr?.array;
-      if (freezeUntilBuf && freezeAttr) {
-        const expiry = uniforms.uTime.value + _msgFreezeTrailDuration;
-        for (const c of _msgLockedCols) _writeFreezeUntilRows(freezeUntilBuf, nRows, c, expiry);
-        freezeAttr.needsUpdate = true;
-      }
-    }
-
-    if (lockData) {
-      for (const c of _msgLockedCols) _writeLockRows(lockData, nRows, c, -9999, -1, 0, 0);
-      for (const c of _msgSpawnCols.keys())  _writeLockRows(lockData, nRows, c, -9999, -1, 0, 0);
-      for (const c of _msgAssigned.keys()) _writeLockRows(lockData, nRows, c, -9999, -1, 0, 0);
-      // Release any reserve columns back to pool
-      const colBAttr2 = geomNow.getAttribute('aColB');
-      const colBBuf2  = colBAttr2?.array;
-      const pool = geomNow._reservePool;
-      if (pool && colBBuf2) {
-        for (const c of [...pool.used]) {
-          _releaseReserve(pool, c, colBBuf2, lockData, colBAttr2, lockAttr, nRows);
+  // 12×12 dot bitmaps at 35 % coverage for text outside ASCII 32–126 (§3.4.2).
+  // Rows of 12 bits, bit 11 = left column, as layoutMessage expects.
+  function _rasterDots(chars, font) {
+    const N = DOT_RASTER_SIZE, sub = 8, size = N * sub;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('matrix-rain: showMessage — 2D canvas context unavailable');
+    ctx.font = font.replace(/\d+(\.\d+)?px/, `${Math.round(size * 0.85)}px`);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const out = new Map();
+    for (const ch of chars) {
+      ctx.clearRect(0, 0, size, size);
+      ctx.fillText(ch, size / 2, size / 2);
+      const px = ctx.getImageData(0, 0, size, size).data;
+      const rows = [];
+      for (let y = 0; y < N; y++) {
+        let bits = 0;
+        for (let x = 0; x < N; x++) {
+          let a = 0;
+          for (let sy = 0; sy < sub; sy++) {
+            for (let sx = 0; sx < sub; sx++) a += px[((y * sub + sy) * size + x * sub + sx) * 4 + 3];
+          }
+          if (a / (255 * sub * sub) >= 0.35) bits |= 1 << (N - 1 - x);
         }
+        rows.push(bits);
       }
-      if ((_msgLockedCols.size || _msgSpawnCols.size || _msgAssigned.size) && lockAttr) {
-        lockAttr.needsUpdate = true;
-      }
+      out.set(ch, rows);
     }
-    _msgLockedCols.clear();
-    _msgSpawnCols.clear();
-    _msgAssigned.clear();
-    _msgSlots = [];
-    _msgClaimedCount = 0;
-    // Always stop band suppression regardless of resetState.
-    uniforms.uMsgRevealActive.value = 0;
-    uniforms.uMsgXMin.value = 0.0;
-    uniforms.uMsgXMax.value = 1.0;
-    uniforms.uMsgRevealProgress.value = 0.0;
-    // B1: reset per-column fade uniforms
-    uniforms.uMsgFading.value    = 0.0;
-    uniforms.uMsgFadeStart.value = 0.0;
-    // D3: clear reserve screen X cache
-    _msgReserveScreenXs = null;
-    if (resetState) {
-      msgState = 'idle';
-      _msgWorldYs = [];
-      _msgTrackCamera = false;
-      _msgCamY0 = 0;
-      // Round 2 state resets
-      _msgAspect0         = 1;
-      _msgExitGlitch      = false;
-      _msgFadeSpread      = 0;
-      _msgFadeDir         = 'left';
-      _msgFadeDuration    = 1.0;
-      _msgFreezeTrailDuration = 0;
-      // C1: fire onComplete before dequeue so re-entrant queueMessage sees msgState=idle
-      if (_msgOnComplete) { const cb = _msgOnComplete; _msgOnComplete = null; cb(); }
-      // C2: auto-dequeue next message
-      if (_msgQueue.length > 0) {
-        const next = _msgQueue.shift();
-        setTimeout(() => _doShowMessage(next.text, next.opts), 0);
-      }
-    }
-    // Always clear callbacks to prevent stale fires
-    _msgOnHold     = null;
-    _msgOnComplete = null;
+    return out;
   }
 
-  // Compute JS-side head Y for column c (approximation — ignores burst/breath/zone).
-  // Matches shader: cyclePos = mod(uTime * aSpeed * speedMul + aSeed * cycleH, cycleH)
-  function _headYjs(colABuf, colBBuf, nRows, c, t) {
-    const base     = c * nRows * 4;
-    const aSpeed   = colABuf[base + 2];
-    const aSeed    = colABuf[base + 3];
-    const aYOff    = colBBuf[base + 0];
-    const aScale   = colBBuf[base + 1];
-    const cellStep = uniforms.uCellH.value * aScale * 1.85;
-    const cycleH   = uniforms.uWorldH.value + nRows * cellStep;
-    const spdMul   = Math.max(0.01, uniforms.uSpeedMul.value);
-    const cp       = ((t * aSpeed * spdMul + aSeed * cycleH) % cycleH + cycleH) % cycleH;
-    return aYOff + uniforms.uWorldH.value / 2 - cp;
+  // Camera basis for the message plane (§3.3): position, forward and right on XZ, pitch.
+  function _msgCameraFrame(msgDepth) {
+    camera.updateMatrixWorld();
+    const pos = camera.getWorldPosition(_msgPos);
+    const dir = camera.getWorldDirection(_msgDir);
+    const pitch = Math.asin(Math.max(-1, Math.min(1, dir.y)));
+    const fwd = _msgFwd.set(dir.x, 0, dir.z);
+    if (fwd.lengthSq() < 1e-10) fwd.set(0, 0, -1);
+    fwd.normalize();
+    const right = _msgRight.setFromMatrixColumn(camera.matrixWorld, 0);
+    right.y = 0;
+    if (right.lengthSq() < 1e-10) right.set(-fwd.z, 0, fwd.x);
+    right.normalize();
+    const frame = planeFrame({ fovDeg: camera.fov, aspect: camera.aspect, pitch, camY: pos.y, msgDepth });
+    return { pos, fwd, right, pitch, frame };
+  }
+
+  function _msgSetPlane(cam, msgDepth, originY) {
+    uniforms.uMsgOrigin.value.set(cam.pos.x + cam.fwd.x * msgDepth, originY, cam.pos.z + cam.fwd.z * msgDepth);
+    uniforms.uMsgRight.value.copy(cam.right);
+  }
+
+  // Bind a letter atlas (or the idle placeholder) and dispose the previous one (§3.7).
+  function _msgSetAtlas(atlas) {
+    const old = uniforms.uMsgAtlas.value;
+    uniforms.uMsgAtlas.value = atlas ? atlas.tex : _msgAtlasIdle;
+    uniforms.uMsgAtlasGrid.value.set(atlas ? atlas.cols : 1, atlas ? atlas.rows : 1);
+    if (old !== _msgAtlasIdle && old !== uniforms.uMsgAtlas.value) old.dispose();
+  }
+
+  function _msgWriteColumns(sched) {
+    const tex = uniforms.uMsgColTex.value;
+    packColumnData(sched.columns, _geomParams.msgCapacity, tex.image.data);
+    tex.needsUpdate = true;
+  }
+
+  // Plane-local block rectangle on the row grid, for the backdrop dim (§3.10).
+  function _msgBlockRect(lay, sched) {
+    const halfP = lay.lanePitch / 2, u = lay.rowUnit;
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const c of sched.columns) {
+      if (!c.mask) continue;
+      const kTop = 31 - Math.clz32(c.mask & -c.mask);
+      const kBot = 31 - Math.clz32(c.mask);
+      x0 = Math.min(x0, c.laneX - halfP);
+      x1 = Math.max(x1, c.laneX + halfP);
+      y1 = Math.max(y1, c.topY - kTop * u + u / 2);
+      y0 = Math.min(y0, c.topY - kBot * u - u / 2);
+    }
+    return { x0, x1, y0, y1 };
+  }
+
+  // Backdrop rectangle, plane depth, and dim envelope (§3.10).
+  function _msgUpdateBackdrop(m, now) {
+    const o = uniforms.uMsgOrigin.value, r = uniforms.uMsgRight.value;
+    const { x0, x1, y0, y1 } = m.rectLocal;
+    let uMin = Infinity, vMin = Infinity, uMax = -Infinity, vMax = -Infinity, behind = false;
+    for (const x of [x0, x1]) {
+      for (const y of [y0, y1]) {
+        _msgTv.set(o.x + r.x * x, o.y + y, o.z + r.z * x, 1)
+          .applyMatrix4(camera.matrixWorldInverse).applyMatrix4(camera.projectionMatrix);
+        if (_msgTv.w <= 0) { behind = true; continue; }
+        const u = _msgTv.x / _msgTv.w * 0.5 + 0.5;
+        const v = 0.5 - _msgTv.y / _msgTv.w * 0.5;   // screenUV: y = 0 at the top
+        uMin = Math.min(uMin, u); uMax = Math.max(uMax, u);
+        vMin = Math.min(vMin, v); vMax = Math.max(vMax, v);
+      }
+    }
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    _msgTv.set(o.x + r.x * cx, o.y + cy, o.z + r.z * cx, 1).applyMatrix4(camera.matrixWorldInverse);
+    uniforms.uMsgPlaneDist.value = -_msgTv.z;
+    if (!behind) uniforms.uMsgRect.value.set(uMin, vMin, uMax, vMax);
+    const tail = m.fadeStart !== null ? 1 : (m.sched.tEnd - now) / 0.5;
+    m.dimE = Math.max(0, Math.min(1, Math.min(m.e0 + (now - m.t0) / 0.5, tail)));
+    uniforms.uMsgDim.value = behind ? 0 : m.dimBackdrop * m.dimE * (1 - uniforms.uMsgFade.value);
+  }
+
+  function _msgEnterErasing(m) {
+    m.state = 'erasing';
+    if (m.exitGlitch) _doGlitch(0.8, 0.3);
+  }
+
+  // End the active message. reason null (destroy) fires no callback and starts no queued message.
+  function _msgEnd(reason) {
+    const m = _msg;
+    if (!m) return;
+    _msg = null;
+    uniforms.uMsgActive.value = 0;
+    uniforms.uMsgFade.value   = 0;
+    uniforms.uMsgDim.value    = 0;
+    _msgSetAtlas(null);
+    if (reason === null) return;
+    m.onComplete?.(reason);
+    while (!_msg && _msgQueue.length > 0) {
+      const next = _msgQueue.shift();
+      _doShowMessage(next.text, next.opts);
+    }
+  }
+
+  // Per-frame message work (§3.9): camera-anchor plane, fade ramp, transitions, backdrop.
+  function _msgTick() {
+    const m = _msg;
+    if (!m) return;
+    const now = uniforms.uTime.value;
+    if (m.anchor === 'camera') {
+      const cam = _msgCameraFrame(m.msgDepth);
+      _msgSetPlane(cam, m.msgDepth, cam.frame.y(m.yFrac));
+    } else {
+      camera.updateMatrixWorld();
+    }
+    if (m.fadeStart !== null) {
+      uniforms.uMsgFade.value = Math.max(0, Math.min(1, (now - m.fadeStart) / m.fadeDur));
+    }
+    if (m.state === 'writing' && now >= m.sched.tHold) {
+      m.state = 'holding';
+      if (m.onHold) {
+        m.onHold();
+        if (_msg !== m) return;
+      }
+    }
+    if (m.state === 'holding' && now >= m.sched.tHold + m.sched.holdDuration) _msgEnterErasing(m);
+    if (now >= m.sched.tEnd) {
+      _msgEnd(m.cleared ? 'cleared' : 'done');
+      return;
+    }
+    _msgUpdateBackdrop(m, now);
+  }
+
+  function _clearMessage({ exit = 'rain', fadeDuration = MESSAGE_DEFAULTS.fadeDuration } = {}) {
+    const m = _msg;
+    if (!m || m.fadeStart !== null) return;   // idle, or a fade already runs
+    const now = uniforms.uTime.value;
+    if (exit === 'fade') {
+      m.fadeDur   = Math.max(1e-3, fadeDuration);
+      m.fadeStart = now;
+      m.sched.tEnd = Math.min(m.sched.tEnd, now + m.fadeDur);
+    } else {
+      applyRainClear(m.sched, now);
+      _msgWriteColumns(m.sched);
+    }
+    m.cleared = true;
+    if (m.state !== 'erasing') _msgEnterErasing(m);
+  }
+
+  // ── Slogan cycles (Mossad, CCP) ───────────────────────────────────────
+  // Each mode owns a cycle; the generation guards stale onComplete and timer callbacks.
+  const _ccpSlogans    = { gen: 0, timer: null, idx: 0 };
+  const _mossadSlogans = { gen: 0, timer: null, idx: 0 };
+
+  function _stopSloganCycle(cyc) {
+    cyc.gen++;
+    clearTimeout(cyc.timer);
+    cyc.timer = null;
+  }
+
+  function _startSloganCycle(cyc, slogans, isActive, msgOpts = {}) {
+    _stopSloganCycle(cyc);
+    const gen = cyc.gen;
+    cyc.idx = 0;
+    const fwd = {};
+    for (const k of MESSAGE_OPTION_KEYS) {
+      if (k !== 'onComplete' && msgOpts[k] !== undefined) fwd[k] = msgOpts[k];
+    }
+    const showNext = () => {
+      cyc.timer = null;
+      if (cyc.gen !== gen || !isActive()) return;
+      handle.showMessage(slogans[cyc.idx++ % slogans.length], {
+        revealDuration: 1.2, holdDuration: 3.0, boost: 4.0, ...fwd,
+        onComplete: (reason) => {
+          msgOpts.onComplete?.(reason);
+          if (cyc.gen !== gen || (reason !== 'done' && reason !== 'cleared')) return;
+          cyc.timer = setTimeout(showNext, 1500);
+        },
+      });
+    };
+    cyc.timer = setTimeout(showNext, 2500);
+  }
+
+  // Show a message now; replaces an active one (§3.9). Returns cancel().
+  function _doShowMessage(text, opts = {}) {
+    const D = MESSAGE_DEFAULTS;
+    const msgDepth = opts.msgDepth ?? D.msgDepth;
+    const font = opts.font ?? D.font;
+    const lines = prepareLines(text);
+    const chars = uniqueChars(lines);
+    const glyphForm = opts.layout === 'vertical' || opts.letterForm !== 'dot';
+    const cam = _msgCameraFrame(msgDepth);
+    const env = {
+      fovDeg: camera.fov, aspect: camera.aspect, pitch: cam.pitch, camY: cam.pos.y, msgDepth,
+      cellW: uniforms.uCellW.value, cellH: uniforms.uCellH.value, nRows: N_ROWS,
+      msgCapacity: _geomParams.msgCapacity,
+    };
+    const atlas = glyphForm && chars.length > 0 ? _buildLetterAtlas(chars, font) : null;
+    const canvasData = atlas ? { advances: atlas.advances, pxCellH: LETTER_CELL_PX } : {};
+    if (!glyphForm && !chars.every(hasDotGlyph)) canvasData.rasterDots = _rasterDots(chars, font);
+    const lay = layoutMessage(lines, opts, env, canvasData);
+    for (const w of lay.warnings) console.warn(`matrix-rain: ${w}`);
+    if (lay.empty) {
+      atlas?.tex.dispose();
+      console.warn('matrix-rain: showMessage — no character to show');
+      return () => {};
+    }
+
+    const now = uniforms.uTime.value;
+    const [trailMin, trailMax] = clampTrailRange(_geomParams.trailMin, _geomParams.trailMax);
+    const sched = buildSchedule(lay, opts, {
+      t0: now, seed: normalizeSeed(opts.seed), trailMin, trailMax, nRows: N_ROWS,
+    });
+    const prev = _msg;
+    const m = {
+      sched,
+      state:       'writing',
+      anchor:      opts.anchor === 'camera' ? 'camera' : 'world',
+      msgDepth,
+      yFrac:       opts.yFrac ?? D.yFrac,
+      rectLocal:   _msgBlockRect(lay, sched),
+      t0:          now,
+      e0:          prev ? prev.dimE : 0,
+      dimE:        0,
+      dimBackdrop: opts.dimBackdrop ?? D.dimBackdrop,
+      exitGlitch:  !!opts.exitGlitch,
+      fadeStart:   null,
+      fadeDur:     0,
+      cleared:     false,
+      onHold:      opts.onHold ?? null,
+      onComplete:  opts.onComplete ?? null,
+    };
+    _msgSetPlane(cam, msgDepth, lay.originY);
+    uniforms.uMsgCellW.value      = uniforms.uCellW.value;
+    uniforms.uMsgCellH.value      = uniforms.uCellH.value;
+    uniforms.uMsgSettleTime.value = Math.max(0, opts.settleTime ?? D.settleTime);
+    uniforms.uMsgDotHz.value      = Math.max(0, opts.dotMutateHz ?? D.dotMutateHz);
+    uniforms.uMsgBoost.value      = opts.boost ?? D.boost;
+    _msgSetAtlas(atlas);
+    _msgWriteColumns(sched);
+    uniforms.uMsgFade.value   = 0;
+    uniforms.uMsgActive.value = 1;
+    _msg = m;
+    if (prev) prev.onComplete?.('replaced');
+    return () => { if (_msg === m) _clearMessage({ exit: 'rain' }); };
   }
 
   // B2: Shared glitch implementation callable from tick and triggerGlitch handle method.
@@ -1594,16 +1222,16 @@ export function initMatrixRain(element, opts = {}) {
     if (_glitchTimerId !== null) { clearTimeout(_glitchTimerId); _glitchTimerId = null; }
     currentRainNodes?.dispose();
     crtHandle?.destroy?.();
-    _clearAllLocks(true);
-    clearTimeout(_ccpSloganTimer);
+    _msgQueue = [];
+    _msgEnd(null);
+    _stopSloganCycle(_ccpSlogans);
     _destroyCCPPanels();
     _destroyCCPExtras();
     // Mossad cleanup
     _destroyMossadPanels();
     clearInterval(_mossadCounterInterval);
     _mossadCounterInterval = null;
-    clearTimeout(_mossadSloganTimer);
-    _mossadSloganTimer = null;
+    _stopSloganCycle(_mossadSlogans);
     // Remove Mossad DOM nodes if present
     for (const id of ['mossad-hud', 'mossad-tint', 'mossad-scan-a', 'mossad-scan-b']) {
       const el = document.getElementById(id);
@@ -1619,8 +1247,6 @@ export function initMatrixRain(element, opts = {}) {
     mesh.geometry = newGeom;
     s.geom = newGeom;
     uniforms.uMsgStart.value = _geomParams.nCols;
-    // Clear any active message — geometry rebuild invalidates all lock state
-    if (msgState !== 'idle') _clearAllLocks(true);
   }
 
   function _resetFrustumVis() {
@@ -1831,294 +1457,6 @@ export function initMatrixRain(element, opts = {}) {
       p.canvasTex.dispose();
     }
     _mossadPanels = [];
-  }
-
-  // ── Mossad slogan cycling ─────────────────────────────────────────────
-  let _mossadSloganTimer = null;
-
-  function _startMossadSlogans(msgOpts = {}) {
-    // Cancel any in-flight cycle before starting a new one; prevents parallel timers
-    // if setMossadMode(true) is called while a cycle is already running.
-    clearTimeout(_mossadSloganTimer);
-    _mossadSloganTimer = null;
-    const rv = msgOpts.revealDuration ?? 1.2;
-    const hd = msgOpts.holdDuration   ?? 3.0;
-    const fd = msgOpts.fadeDuration   ?? 0.8;
-    _mossadSloganIdx = 0;
-    function showNext() {
-      if (!_mossadActive) return;
-      handle.showMessage(MOSSAD_SLOGANS[_mossadSloganIdx % MOSSAD_SLOGANS.length], {
-        revealDuration: rv,
-        holdDuration:   hd,
-        fadeDuration:   fd,
-        boost:          msgOpts.boost       ?? 4.0,
-        tolMultMin:     msgOpts.tolMultMin  ?? undefined,
-        tolMultMax:     msgOpts.tolMultMax  ?? undefined,
-        tolMinScale:    msgOpts.tolMinScale ?? undefined,
-      });
-      _mossadSloganIdx++;
-      _mossadSloganTimer = setTimeout(showNext, (rv + hd + fd + 1.5) * 1000);
-    }
-    _mossadSloganTimer = setTimeout(showNext, 2500);
-  }
-
-  // ── CCP slogan cycling ────────────────────────────────────────────────
-  function _startSlogans(msgOpts = {}) {
-    if (!_ccpSloganActive) return;
-    // Cancel any in-flight cycle before starting a new one; prevents parallel timers
-    // if setCCPMode(true) is called while a cycle is already running.
-    clearTimeout(_ccpSloganTimer);
-    _ccpSloganTimer = null;
-    const rv = msgOpts.revealDuration ?? 1.2;
-    const hd = msgOpts.holdDuration   ?? 3.0;
-    const fd = msgOpts.fadeDuration   ?? 0.8;
-    _ccpSloganIdx = 0;
-    function showNext() {
-      if (!_ccpActive || !_ccpSloganActive) return;
-      handle.showMessage(CCP_SLOGANS[_ccpSloganIdx % CCP_SLOGANS.length], {
-        revealDuration: rv,
-        holdDuration:   hd,
-        fadeDuration:   fd,
-        boost:          msgOpts.boost       ?? 4.0,
-        tolMultMin:     msgOpts.tolMultMin  ?? undefined,
-        tolMultMax:     msgOpts.tolMultMax  ?? undefined,
-        tolMinScale:    msgOpts.tolMinScale ?? undefined,
-      });
-      _ccpSloganIdx++;
-      _ccpSloganTimer = setTimeout(showNext, (rv + hd + fd + 1.5) * 1000);
-    }
-    _ccpSloganTimer = setTimeout(showNext, 2500);
-  }
-
-  function _normalizeMessageLineForDisplay(line) {
-    if (_activeCharSet !== 'hebrew' && _activeCharSet !== 'arabic') return line;
-    if (!/[\u0590-\u05FF\u0600-\u06FF]/.test(line)) return line;
-    return [...line].reverse().join('');
-  }
-
-  // C2: Inner closure for showMessage — accessible from tick/_clearAllLocks.
-  // (showMessage handle method is a thin wrapper so C2's queueMessage can call this directly.)
-  function _doShowMessage(text, opts = {}) {
-    if (typeof text === 'string') text = [text];
-    text = text.map(_normalizeMessageLineForDisplay);
-    const {
-      yFrac                = 0.5,
-      lineSpacing          = 0.12,
-      revealDuration       = 2.0,
-      holdDuration         = 4.0,
-      fadeDuration         = 1.0,
-      boost                = 2.0,
-      trackCamera          = false,
-      tolMultMin           = 4,
-      tolMultMax           = 18,
-      tolMinScale          = 1.3,
-      // Round 2 additions
-      cascadeDir           = undefined,  // A1: 'left'|'right'|'center-out'|'rain'|undefined
-      fadeSpread           = 0,          // B1: stagger window in seconds (0 = simultaneous)
-      fadeDir              = 'left',     // B1: 'left'|'right'|'center-out'|'random'
-      exitGlitch           = false,      // B2: fire glitch at hold→fading
-      exitGlitchIntensity  = 0.8,        // B2: glitch peak intensity
-      exitGlitchDuration   = 0.3,        // B2: glitch duration in seconds
-      freezeTrailDuration  = 0,          // B3: seconds to hold trail after fade completes (0=off)
-      onHold               = null,       // C1: fired at revealing→holding
-      onComplete           = null,       // C1: fired at end of fade
-    } = opts;
-
-    // ── Auto-size reserve pool from total non-space chars ─────────────
-    const _totalNonSpace = text.reduce(
-      (acc, line) => acc + [...line].filter(c => c !== ' ').length, 0);
-    const _requiredReserves = Math.min(
-      Math.floor(_geomParams.nCols / 4),
-      Math.max(48, _totalNonSpace * 3)
-    );
-    if (_requiredReserves > _geomParams.spawnReserves) {
-      _geomParams.spawnReserves = _requiredReserves;
-      rebuildGeom();
-    }
-
-    // Clear any active message before starting a new one
-    if (msgState !== 'idle') _clearAllLocks(true);
-
-    const geomNow  = mesh.geometry;
-    const lockAttr = geomNow.getAttribute('aLockState');
-    const colAAttr = geomNow.getAttribute('aColA');
-    const colBAttr = geomNow.getAttribute('aColB');
-    if (!lockAttr || !colAAttr || !colBAttr) return;
-    const lockData = lockAttr.array;
-    const colABuf  = colAAttr.array;
-    const colBBuf  = colBAttr.array;
-    const nCols    = _geomParams.nCols;
-    const nRows    = geomNow.instanceCount / nCols;
-
-    // ── Compute world Y for each line ─────────────────────────────────
-    const wH     = uniforms.uWorldH.value;
-    _msgUVToLocalX = wH * camera.aspect;
-    _msgUVToLocalY = wH;
-    _msgAspect0    = camera.aspect;  // D1: snapshot for resize detection
-
-    const nLines   = text.length;
-    const blockTop = yFrac - ((nLines - 1) / 2) * lineSpacing;
-    _msgWorldYs = text.map((_, i) => {
-      const uvY = blockTop + i * lineSpacing;
-      return (0.5 - uvY) * _msgUVToLocalY;
-    });
-
-    // ── Project column world positions to screen X via camera VP ──────
-    camera.updateMatrixWorld();
-    camera.updateProjectionMatrix();
-    const vpMat = new THREE.Matrix4().multiplyMatrices(
-      camera.projectionMatrix, camera.matrixWorldInverse
-    );
-    const tmpV = new THREE.Vector4();
-
-    const reserveStart = geomNow._reservePool?.reserveStart ?? nCols;
-
-    // D3: Pre-allocate reserve screen-X cache (populated at start of each revealing tick)
-    _msgReserveScreenXs = new Float32Array(reserveStart);
-
-    // ── Build slot array ──────────────────────────────────────────────
-    const w = renderer.domElement.width  || element.clientWidth  || 512;
-    const h = renderer.domElement.height || element.clientHeight || 512;
-    const font = `bold ${Math.max(24, Math.round(h * 0.07))}px monospace`;
-    const tmpCanvas = document.createElement('canvas');
-    tmpCanvas.width = w; tmpCanvas.height = 16;
-    const tCtx = tmpCanvas.getContext('2d');
-    if (!tCtx) { console.warn('matrix-rain: showMessage — 2D canvas context unavailable'); return; }
-    tCtx.font  = font;
-
-    _msgSlots = [];
-    _msgClaimedCount = 0;
-    let overallStartUV = 1, overallEndUV = 0;
-
-    for (let li = 0; li < nLines; li++) {
-      const lineText  = text[li];
-      const lineWorldY = _msgWorldYs[li];
-      const chars    = [...lineText];
-      const advances = chars.map(ch => tCtx.measureText(ch).width);
-      const totalPx  = advances.reduce((a, b) => a + b, 0);
-      if (totalPx === 0) continue;
-
-      const startUV = 0.5 - (totalPx / w) * 0.5;
-      if (startUV < overallStartUV) overallStartUV = startUV;
-      if (startUV + totalPx / w > overallEndUV) overallEndUV = startUV + totalPx / w;
-
-      let curPx = 0;
-      for (let i = 0; i < chars.length; i++) {
-        const centerUV = startUV + (curPx + advances[i] * 0.5) / w;
-        const halfUV   = (advances[i] * 0.5) / w;
-        const glyph    = charToGlyphIdx(chars[i], _activeCharSet);
-        const isSpace  = chars[i] === ' ';
-        const jitterHash = _h2js(li * 17.13 + i * 0.71 + glyph * 0.031, 9.17);
-        const pickBias   = _h2js(li * 3.1 + i * 7.3 + glyph * 0.017, 0.91);
-        const yJitter    = isSpace ? 0 : (jitterHash - 0.5) * uniforms.uCellH.value * 1.35;
-        _msgSlots.push({
-          screenX: centerUV,
-          halfUV:  Math.max(halfUV, 0.01),
-          glyph,
-          claimed: isSpace,
-          colIdx:  -1,
-          lineIdx: li,
-          worldY:  lineWorldY + yJitter,
-          yJitter,
-          pickBias,
-          fallbackTriggered: false,
-          revealDelay: 0,  // A1: seconds after msgRevealStart before fallback is eligible
-        });
-        if (isSpace) _msgClaimedCount++;
-        curPx += advances[i];
-      }
-    }
-
-    if (_msgSlots.length === 0) return;
-
-    // ── Assign columns to character slots ─────────────────────────────
-    // Use an order-preserving matcher per line. This keeps the reveal legible
-    // even when screen-space column density is irregular.
-    const usedCols = new Set();
-    for (let li = 0; li < nLines; li++) {
-      const lineSlots = [];
-      for (let si = 0; si < _msgSlots.length; si++) {
-        const slot = _msgSlots[si];
-        if (slot.claimed || slot.lineIdx !== li) continue;
-        slot.slotIdx = si;
-        lineSlots.push(slot);
-      }
-      const lineColScreen = _projectVisibleColumnsAtWorldY(_msgWorldYs[li], colABuf, nRows, reserveStart, vpMat);
-      _assignOrderedLineSlots(lineSlots, usedCols, lineColScreen);
-      for (const slot of lineSlots) {
-        delete slot.slotIdx;
-        if (slot.colIdx >= 0) {
-          _writeLockRows(lockData, nRows, slot.colIdx, slot.worldY, slot.glyph, 0, 0);
-        }
-      }
-    }
-
-    // A1: Compute per-slot revealDelay based on cascadeDir.
-    // Spreads the fallback eligibility across 60% of the reveal window.
-    if (cascadeDir) {
-      const nonSpaceSlots = _msgSlots.filter(s => !s.claimed);
-      const xs   = nonSpaceSlots.map(s => s.screenX);
-      const xMin = Math.min(...xs);
-      const xMax = Math.max(...xs);
-      for (const slot of nonSpaceSlots) {
-        const xFrac = (slot.screenX - xMin) / (xMax - xMin || 1);
-        let t = 0;
-        switch (cascadeDir) {
-          case 'left':       t = xFrac; break;
-          case 'right':      t = 1 - xFrac; break;
-          case 'center-out': t = Math.abs(xFrac - 0.5) * 2; break;
-          case 'rain':       slot._rainSpeed = slot.colIdx >= 0 ? colABuf[slot.colIdx * nRows * 4 + 2] : 0; break;
-          default:           t = 0;
-        }
-        if (cascadeDir !== 'rain') slot.revealDelay = t * revealDuration * 0.6;
-      }
-      if (cascadeDir === 'rain') {
-        const assigned = nonSpaceSlots.filter(s => s.colIdx >= 0);
-        assigned.sort((a, b) => (b._rainSpeed ?? 0) - (a._rainSpeed ?? 0));
-        assigned.forEach((slot, i) => {
-          slot.revealDelay = (i / (assigned.length || 1)) * revealDuration * 0.6;
-        });
-        nonSpaceSlots.forEach(s => { if (s.revealDelay === undefined) s.revealDelay = 0; });
-      }
-    }
-
-    lockAttr.needsUpdate = true;
-
-    // ── Band suppression setup ─────────────────────────────────────────
-    const topWorldY = _msgWorldYs[0];
-    const botWorldY = _msgWorldYs[nLines - 1];
-    uniforms.uMsgBoost.value      = boost;
-    uniforms.uMsgRevealY.value    = (topWorldY + botWorldY) / 2;
-    uniforms.uMsgRevealBand.value = Math.abs(botWorldY - topWorldY) / 2 + 2 * uniforms.uCellH.value;
-    uniforms.uMsgRevealActive.value = 0.0;
-    const margin = (_msgSlots.length > 0 ? _msgSlots[0].halfUV : 0.01);
-    uniforms.uMsgXMin.value = Math.max(0.0, overallStartUV - margin);
-    uniforms.uMsgXMax.value = Math.min(1.0, overallEndUV   + margin);
-    msgTolMultMin     = tolMultMin;
-    msgTolMultMax     = tolMultMax;
-    msgTolMinScale    = tolMinScale;
-
-    // Store Round 2 state
-    _msgFadeDuration         = fadeDuration;   // B1
-    _msgFadeSpread           = fadeSpread;     // B1
-    _msgFadeDir              = fadeDir;        // B1
-    _msgExitGlitch           = exitGlitch;     // B2
-    _msgExitGlitchIntensity  = exitGlitchIntensity; // B2
-    _msgExitGlitchDuration   = exitGlitchDuration;  // B2
-    _msgFreezeTrailDuration  = freezeTrailDuration; // B3
-    _msgOnHold               = onHold  ?? null;  // C1
-    _msgOnComplete           = onComplete ?? null; // C1
-
-    const now = prevTs || performance.now() * 0.001;
-    msgRevealStart    = now;
-    msgHoldDuration   = holdDuration;
-    msgFadeSpeed      = fadeDuration > 0 ? 1.0 / fadeDuration : Infinity;
-    msgRevealEnd       = now + revealDuration;
-    msgRevealFallbackT = now + revealDuration * 0.92;
-    uniforms.uMsgRevealProgress.value = 1.0;
-    _msgTrackCamera   = trackCamera;
-    _msgCamY0         = camera.position.y;
-    msgState          = 'revealing';
   }
 
   // ── Control handle ────────────────────────────────────────────────────
@@ -2908,195 +2246,50 @@ export function initMatrixRain(element, opts = {}) {
       catch (e) { console.warn('matrix-rain: deleteSavedPreset() failed:', e); }
     },
 
-    // ── Message reveal API ────────────────────────────────────────────────
+    // ── Message API (SPEC-message-reveal-v3 §4) ────────────────────────────
     /**
-     * Display a message by locking rain column heads to target characters.
-     *
-     * @param {string|string[]} text
-     * @param {object} [opts]
-     * @param {number}  [opts.yFrac=0.5]            vertical centre 0–1
-     * @param {number}  [opts.lineSpacing=0.12]      UV gap between lines
-     * @param {number}  [opts.revealDuration=2.0]    seconds for organic reveal
-     * @param {number}  [opts.holdDuration=4.0]      seconds to hold
-     * @param {number}  [opts.fadeDuration=1.0]      seconds to fade out
-     * @param {number}  [opts.boost=2.0]             brightness multiplier for locked heads
-     * @param {boolean} [opts.trackCamera=false]     track camera.y during hold
-     * @param {string}  [opts.cascadeDir]            A1: reveal order 'left'|'right'|'center-out'|'rain'
-     * @param {number}  [opts.fadeSpread=0]          B1: stagger window in seconds (0=simultaneous)
-     * @param {string}  [opts.fadeDir='left']        B1: 'left'|'right'|'center-out'|'random'
-     * @param {boolean} [opts.exitGlitch=false]      B2: fire glitch at hold→fading transition
-     * @param {number}  [opts.exitGlitchIntensity]   B2: glitch peak intensity (default 0.8)
-     * @param {number}  [opts.exitGlitchDuration]    B2: glitch duration seconds (default 0.3)
-     * @param {number}  [opts.freezeTrailDuration=0] B3: seconds to hold trail after fade (0=off)
-     * @param {Function} [opts.onHold]               C1: callback at revealing→holding
-     * @param {Function} [opts.onComplete]           C1: callback after fade completes
+     * Write a message with writer columns that fall in front of the camera.
+     * @param {string|string[]} text  Text with '\n' breaks, or lines
+     * @param {object} [opts]  §4 options; see MESSAGE_OPTION_KEYS in matrix-rain-message.js
+     * @returns {Function} cancel(): clearMessage({ exit: 'rain' }) if this message is still active
      */
-    showMessage(text, opts = {}) { _doShowMessage(text, opts); },
+    showMessage(text, opts = {}) { return _doShowMessage(text, opts); },
 
     /**
-     * Interrupt the current message and fade it out immediately.
+     * End the active message.
      * @param {object} [opts]
-     * @param {number} [opts.fadeDuration]  seconds to fade (default: 0.8)
+     * @param {'rain'|'fade'} [opts.exit='rain']  erase heads fall now, or fade out
+     * @param {number} [opts.fadeDuration=0.8]    seconds, exit 'fade' only
      */
-    clearMessage(opts = {}) {
-      const { fadeDuration = 0.8 } = opts;
-      if (msgState === 'idle') return;
-      uniforms.uMsgRevealActive.value = 0;  // stop band suppression immediately
-      uniforms.uMsgRevealProgress.value = 1.0; // ensure we fade from full brightness
-      uniforms.uMsgXMin.value = 0.0;
-      uniforms.uMsgXMax.value = 1.0;
-      msgFadeSpeed = fadeDuration > 0 ? 1.0 / fadeDuration : Infinity;
-      msgFadeStart = prevTs || performance.now() * 0.001;
-      msgState     = 'fading';
+    clearMessage(opts = {}) { _clearMessage(opts); },
+
+    /** Show now when idle; otherwise start when the active message ends. Returns nothing. */
+    queueMessage(text, opts = {}) {
+      if (!_msg) _doShowMessage(text, opts);
+      else _msgQueue.push({ text, opts });
     },
 
-    setMessageReserves(n) {
-      if (msgState !== 'idle') {
-        console.warn('setMessageReserves: ignored while message is active');
+    /** Drop queued messages; the active message continues. */
+    clearQueue() { _msgQueue = []; },
+
+    /** Set the writer column count 16–256; rebuilds geometry. Ignored with a warning while a message is active. */
+    setMessageCapacity(n) {
+      if (_msg) {
+        console.warn('matrix-rain: setMessageCapacity ignored while a message is active');
         return;
       }
-      const capped = Math.max(1, Math.min(Math.floor(_geomParams.nCols / 4), Math.round(n)));
-      if (capped !== _geomParams.spawnReserves) {
-        _geomParams.spawnReserves = capped;
-        rebuildGeom();
-      }
+      const cap = clampMsgCapacity(n);
+      if (cap === _geomParams.msgCapacity) return;
+      _geomParams.msgCapacity = cap;
+      uniforms.uMsgColTex.value.dispose();
+      allocMsgColTex(cap);
+      rebuildGeom();
     },
 
-    setMsgBandSuppress(on) { uniforms.uMsgBandSuppress.value = on ? 1.0 : 0.0; },
-    setMsgSettleSharpness(v) { uniforms.uMsgSettleSharpness.value = Math.max(0.5, Math.min(20, v)); },
-
-    // ── Round 2 message handle methods ────────────────────────────────────
-    /** A2: Boost locked-column trail brightness near the head during reveal (0=off). */
+    /** Writer trail brightness boost near the head, 0–3 (0 = off); decay 1–20. */
     setMsgTrailBoost(boost, decay) {
       uniforms.uMsgTrailBoost.value = Math.max(0, Math.min(3, boost));
       if (decay !== undefined) uniforms.uMsgTrailDecay.value = Math.max(1, Math.min(20, decay));
-    },
-
-    /** A3: Blend scramble candidates from full-atlas (0) to same atlas row as target (1). */
-    setSettleSetBlend(v) { uniforms.uSettleSetBlend.value = Math.max(0, Math.min(1, v)); },
-
-    /** B1: Set stagger window for per-column fade (0 = all fade together). */
-    setMsgFadeSpread(v) { _msgFadeSpread = Math.max(0, v); },
-
-    /** C2: Enqueue a message; fires immediately if idle, otherwise appended to queue. */
-    queueMessage(text, opts = {}) {
-      if (msgState === 'idle') {
-        _doShowMessage(text, opts);
-      } else {
-        _msgQueue.push({ text, opts });
-      }
-    },
-
-    /** C2: Clear pending message queue without cancelling the active message. */
-    clearQueue() { _msgQueue = []; },
-
-    /**
-     * C3: Display a single word vertically along one column.
-     * Characters lock immediately (no organic arrive-and-lock wait).
-     *
-     * @param {string} text  The word to display (max ~10 chars)
-     * @param {object} [opts]
-     * @param {number} [opts.xFrac=0.5]          Screen UV X of the target column (0–1)
-     * @param {number} [opts.yFrac=0.5]          Screen UV Y of the text block centre (0–1)
-     * @param {number} [opts.holdDuration=4.0]   Seconds to hold
-     * @param {number} [opts.fadeDuration=1.0]   Seconds to fade out
-     * @param {Function} [opts.onHold]           C1: callback at lock→holding
-     * @param {Function} [opts.onComplete]       C1: callback after fade
-     */
-    showVerticalMessage(text, opts = {}) {
-      if (typeof text !== 'string') return;
-      const chars = [...text];
-      if (chars.length === 0) return;
-
-      const {
-        xFrac         = 0.5,
-        yFrac         = 0.5,
-        holdDuration  = 4.0,
-        fadeDuration  = 1.0,
-        boost         = 2.0,
-        exitGlitch    = false,
-        exitGlitchIntensity = 0.8,
-        exitGlitchDuration  = 0.3,
-        freezeTrailDuration = 0,
-        onHold        = null,
-        onComplete    = null,
-      } = opts;
-
-      if (msgState !== 'idle') _clearAllLocks(true);
-
-      const geomNow  = mesh.geometry;
-      const lockAttr = geomNow.getAttribute('aLockState');
-      const colAAttr = geomNow.getAttribute('aColA');
-      const colBAttr = geomNow.getAttribute('aColB');
-      if (!lockAttr || !colAAttr || !colBAttr) return;
-      const lockData = lockAttr.array;
-      const colABuf  = colAAttr.array;
-      const colBBuf  = colBAttr.array;
-      const nCols    = _geomParams.nCols;
-      const nRows    = geomNow.instanceCount / nCols;
-      const reserveStart = geomNow._reservePool?.reserveStart ?? nCols;
-
-      // Project column world positions; find closest to xFrac.
-      camera.updateMatrixWorld();
-      camera.updateProjectionMatrix();
-      _msgVpMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-      const wH    = uniforms.uWorldH.value;
-      const wY0   = (0.5 - yFrac) * wH;  // world Y of vertical block centre
-
-      let bestCol = -1, bestDist = Infinity;
-      for (let c = 0; c < reserveStart; c++) {
-        const base = c * nRows * 4;
-        const wx   = colABuf[base + 0] + uniforms.uColumnOffset.value.x;
-        const wz   = colABuf[base + 1] + uniforms.uColumnOffset.value.y;
-        _msgTv.set(wx, wY0, wz, 1.0).applyMatrix4(_msgVpMat);
-        if (_msgTv.w <= 0) continue;
-        const sx   = (_msgTv.x / _msgTv.w) * 0.5 + 0.5;
-        const dist = Math.abs(sx - xFrac);
-        if (dist < bestDist) { bestDist = dist; bestCol = c; }
-      }
-      if (bestCol < 0) return;
-
-      // Lock each character immediately at the appropriate world Y.
-      const n        = chars.length;
-      const aScale   = colBBuf[bestCol * nRows * 4 + 1];
-      const cellStep = uniforms.uCellH.value * aScale * 1.85;
-      const now      = prevTs || performance.now() * 0.001;
-
-      _msgSlots = [];
-      _msgLockedCols.add(bestCol);
-      for (let i = 0; i < n; i++) {
-        const lockY = wY0 + (i - (n - 1) / 2) * cellStep;
-        const glyph = charToGlyphIdx(chars[i], _activeCharSet);
-        _writeLockRows(lockData, nRows, bestCol, lockY, glyph, now, 0);
-        _msgSlots.push({ screenX: 0, halfUV: 0.01, glyph, claimed: true,
-                         colIdx: bestCol, lineIdx: 0, worldY: lockY,
-                         fallbackTriggered: true, revealDelay: 0 });
-      }
-      lockAttr.needsUpdate = true;
-      _msgClaimedCount = _msgSlots.length;
-      _msgWorldYs      = [wY0];
-
-      uniforms.uMsgBoost.value            = boost;
-      uniforms.uMsgRevealProgress.value   = 1.0;
-      uniforms.uMsgRevealActive.value     = 0.0;
-      _msgFadeDuration         = fadeDuration;
-      _msgFadeSpread           = 0;
-      _msgExitGlitch           = exitGlitch;
-      _msgExitGlitchIntensity  = exitGlitchIntensity;
-      _msgExitGlitchDuration   = exitGlitchDuration;
-      _msgFreezeTrailDuration  = freezeTrailDuration;
-      _msgOnHold               = onHold ?? null;
-      _msgOnComplete           = onComplete ?? null;
-      _msgAspect0              = camera.aspect;
-
-      msgHoldDuration   = holdDuration;
-      msgFadeSpeed      = fadeDuration > 0 ? 1.0 / fadeDuration : Infinity;
-      msgRevealStart    = now;
-      msgRevealEnd      = now;  // skip reveal phase — go directly to holding
-      msgRevealFallbackT = now;
-      msgHoldEnd        = now + holdDuration;
-      msgState          = 'holding';
-      if (_msgOnHold) { const cb = _msgOnHold; _msgOnHold = null; cb(); }
     },
 
     // ── externalLoop API ──────────────────────────────────────────────────
@@ -3278,11 +2471,10 @@ export function initMatrixRain(element, opts = {}) {
           handle.setHoloAberration(0.012);
           handle.triggerSpeedRamp(3.0, 1.2);
         }
-        _startSlogans(msgOpts);
+        _startSloganCycle(_ccpSlogans, CCP_SLOGANS, () => _ccpActive && _ccpSloganActive, msgOpts);
       } else {
         _ccpFadeDir = -1;
-        clearTimeout(_ccpSloganTimer);
-        _ccpSloganTimer = null;
+        _stopSloganCycle(_ccpSlogans);
         if (_ccpSaved) {
           handle.setColor(toHex(_ccpSaved.colorR, _ccpSaved.colorG, _ccpSaved.colorB));
           handle.setColor2(toHex(_ccpSaved.color2R, _ccpSaved.color2G, _ccpSaved.color2B));
@@ -3322,7 +2514,7 @@ export function initMatrixRain(element, opts = {}) {
     /** Whether CCP slogans cycle while active. */
     setCCPSlogans(on) {
       _ccpSloganActive = !!on;
-      if (!on) { clearTimeout(_ccpSloganTimer); _ccpSloganTimer = null; }
+      if (!on) _stopSloganCycle(_ccpSlogans);
     },
 
     // ── Mossad easter egg handle methods ───────────────────────────────────
@@ -3352,12 +2544,11 @@ export function initMatrixRain(element, opts = {}) {
           handle.setVignette(0.75);
           handle.setHoloAberration(0.008);
         }
-        _startMossadSlogans(msgOpts);
+        _startSloganCycle(_mossadSlogans, MOSSAD_SLOGANS, () => _mossadActive, msgOpts);
         ensureMossadScanStyle();
       } else {
         _mossadFadeDir = -1;
-        clearTimeout(_mossadSloganTimer);
-        _mossadSloganTimer = null;
+        _stopSloganCycle(_mossadSlogans);
         clearInterval(_mossadCounterInterval);
         _mossadCounterInterval = null;
         if (_mossadSaved) {

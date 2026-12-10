@@ -106,15 +106,7 @@ export function makeUniforms(glyphCount = 56, gridW = 8, gridH = 8, lutTexture =
     uGlobeInteract:  uniform(1.0),   // 0 = off, 1 = on — gates globe proximity pulse
     uSwayAmt:        uniform(0.04),  // lateral sway amplitude (world units)
     uSwayDecay:      uniform(1.5),   // exponential decay rate — higher = settles faster
-    uMsgRevealProgress:  uniform(0.0),                   // overall effect opacity 0→1→0
-    uMsgBoost:           uniform(2.0),                   // brightness multiplier for locked head glyphs
-    uMsgRevealY:         uniform(0.0),                   // world Y of locked head zone
-    uMsgRevealBand:      uniform(0.35),                  // half-height of suppression band (world units)
-    uMsgRevealActive:    uniform(0.0),                   // 1 = suppress non-locked glyphs in band
-    uMsgXMin:            uniform(0.0),                   // screen UV left bound of message text
-    uMsgXMax:            uniform(1.0),                   // screen UV right bound of message text
-    uMsgBandSuppress:    uniform(0.0),                   // user toggle: 1 = enable band suppression
-    uMsgSettleSharpness: uniform(4.0),                   // scramble-to-settle speed (1/s); settle in 1/value seconds
+    uMsgBoost:           uniform(2.0),                   // brightness multiplier for latched writer cells
     uGlyphWeightLUT:    texture(lutTexture),             // 256×1 inverse-CDF glyph weight LUT
     uBrightness:     uniform(1.0),   // output brightness multiplier — range [0.2, 2.0]
     uBreathAmt:      uniform(1.0),   // speed-oscillation amplitude scale — 0 = off, 1 = ±15%
@@ -185,13 +177,9 @@ export function makeUniforms(glyphCount = 56, gridW = 8, gridH = 8, lutTexture =
     uSpiralAmt:   uniform(0.0),         // orbital amplitude 0–1; 0 = off
     uSpiralRate:  uniform(0.1),         // angular velocity rad/s; range [0, 0.5]
     uSpiralPitch: uniform(Math.PI),     // angular phase spread per unit of aSpawnTheta [0–2π]
-    // Message reveal improvements (Round 2)
-    uMsgTrailBoost:   uniform(0.0),    // A2: additive brightness multiplier for locked-column trail  0–3
+    // Writer trail boost
+    uMsgTrailBoost:   uniform(0.0),    // A2: additive brightness multiplier for writer trails        0–3
     uMsgTrailDecay:   uniform(8.0),    // A2: exponential decay rate for trail boost                  1–20
-    uSettleSetBlend:  uniform(0.0),    // A3: scramble set narrowing — 0=full atlas, 1=same atlas row  0–1
-    uMsgFadeStart:    uniform(0.0),    // B1: absolute uTime when per-column staggered fade began
-    uMsgFadeDuration: uniform(1.0),    // B1: staggered fade duration in seconds
-    uMsgFading:       uniform(0.0),    // B1: 1 = per-column fade active; 0 = use uMsgRevealProgress global
     // Message writer columns (SPEC-message-reveal-v3 §3.11)
     uMsgActive:     uniform(0.0),                          // 1 while a message is not idle
     uMsgStart:      uniform(1e9),                          // first writer column index (= nCols)

@@ -115,9 +115,6 @@ describe('makeUniforms() default scalar values', () => {
 
   // Message reveal
   it('uMsgBoost defaults to 2', () => expect(u.uMsgBoost.value).toBe(2));
-  it('uMsgRevealActive defaults to 0', () => expect(u.uMsgRevealActive.value).toBe(0));
-  it('uMsgBandSuppress defaults to 0', () => expect(u.uMsgBandSuppress.value).toBe(0));
-  it('uMsgSettleSharpness defaults to 4', () => expect(u.uMsgSettleSharpness.value).toBe(4));
 
   // Message writer columns (SPEC-message-reveal-v3 §3.11). uMsgActive 0 and uMsgStart 1e9
   // keep every writer column culled until initMatrixRain and a message set them.

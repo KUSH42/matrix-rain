@@ -58,7 +58,22 @@ export const MESSAGE_DEFAULTS = Object.freeze({
   releaseSpread: 0.6,
   writeSpeed: 4.0,
   minWriteSpeed: 0.1,
+  anchor: 'world',
+  font: 'bold 96px monospace',
+  settleTime: 0.25,
+  dotMutateHz: 2.0,
+  boost: 2.0,
+  dimBackdrop: 0.6,
+  fadeDuration: 0.8,
 });
+
+/** Every showMessage option name in spec §4. Callers that forward options filter by it. */
+export const MESSAGE_OPTION_KEYS = Object.freeze([
+  'letterForm', 'layout', 'anchor', 'xFrac', 'yFrac', 'letterHeight', 'lineSpacing', 'msgDepth',
+  'font', 'cascade', 'exitCascade', 'revealDuration', 'holdDuration', 'releaseSpread',
+  'writeSpeed', 'settleTime', 'dotMutateHz', 'boost', 'dimBackdrop', 'exitGlitch', 'seed',
+  'onHold', 'onComplete',
+]);
 
 // ── Hash and seed ───────────────────────────────────────────────────────────
 
