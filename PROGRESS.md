@@ -142,6 +142,7 @@ All items go in `specs/` before implementation.
   - `package.json`: `gen-atlas`/`gen-atlas:set` scripts; canvas+msdf-atlas-gen in devDependencies
   - `.gitignore`: `data/fonts/` added
   - Atlas PNGs generated: `matrix1999`, `latin`, `ascii`, `cyber`, `cyrillic`, `japanese`, `chinese`, `orbitron`, `iosevka`, `datatype`, `gsanscode` (all in `data/`)
+  - 2026-12-10 fix: `gen-atlas-cli.js` placed each glyph centred on its own box, so the baseline was lost (`-` and `_` identical, no descenders). It now places glyphs by `planeBounds` on one baseline per set (set ink extent centred in the cell) and centres only horizontally. All 13 MTSDF atlases regenerated (`orbitron` unchanged byte-for-byte). Evidence: ascii ink rows `a`/`x`/`A`/`.` end at row 46, `p`/`,` at 56, `-` 29–31, `_` 47–49; no glyph touches a cell edge in any set.
 
 - [x] **SPEC-column-flocking-spawn** — inter-column group behaviour + spawn helpers (5 changes)
   - **Change 1 — Cluster Burst Contagion**: `aClusterBurstSeed` attribute (same seed per cluster); `uContagionStrength` uniform; `burstIndiv` + `contagionBurst` → `burstActive`; `setContagion(v)` handle method

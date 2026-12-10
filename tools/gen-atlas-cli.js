@@ -284,6 +284,24 @@ async function generateSet(name, opts = {}) {
 
   const bH = binaryAtlas.height;
 
+  // Shared baseline: place every glyph by its planeBounds relative to one
+  // baseline per set, so '-' and '_' keep their heights and descenders stay
+  // below the baseline. The baseline centres the set's combined vertical
+  // extent in the cell. planeBounds are em units, y-up; atlas.size is px/em.
+  const pxPerEm = binaryJson.atlas.size;
+  let maxTop = -Infinity;
+  let minBottom = Infinity;
+  for (const bg of binaryJson.glyphs) {
+    if (!bg.planeBounds) continue;
+    maxTop    = Math.max(maxTop, bg.planeBounds.top);
+    minBottom = Math.min(minBottom, bg.planeBounds.bottom);
+  }
+  const extentPx  = (maxTop - minBottom) * pxPerEm;
+  const baselineY = CELL_PX / 2 + ((maxTop + minBottom) / 2) * pxPerEm;
+  if (extentPx > CELL_PX) {
+    console.warn(`  [warn] Set vertical extent ${extentPx.toFixed(1)} px exceeds ${CELL_PX} px cell — tallest glyphs will be clipped`);
+  }
+
   for (let i = 0; i < glyphs.length; i++) {
     const g    = glyphs[i];
     const cellX = (i % gridW) * CELL_PX;
@@ -304,9 +322,12 @@ async function generateSet(name, opts = {}) {
       const { sx, sy, sw, sh } = srcRect(binG, bH);
       if (sw <= 0 || sh <= 0) continue;
 
-      // Center the source glyph within the CELL_PX × CELL_PX cell
+      // Centre horizontally; place vertically on the shared baseline.
+      // srcRect rounds the half-pixel atlasBounds outwards, so offset by the
+      // distance from the rounded source top to the true box top.
+      const boxTopOffset = (bH - binG.atlasBounds.top) - sy;
       const destX = cellX + Math.round((CELL_PX - sw) / 2);
-      const destY = cellY + Math.round((CELL_PX - sh) / 2);
+      const destY = cellY + Math.round(baselineY - binG.planeBounds.top * pxPerEm - boxTopOffset);
 
       outCtx.drawImage(srcCanvas, sx, sy, sw, sh, destX, destY, sw, sh);
     }
