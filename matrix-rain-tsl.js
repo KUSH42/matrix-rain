@@ -1058,11 +1058,12 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const rMask  = smoothstep(float(0.5).sub(rAA), float(0.5).add(rAA), sampleGlyph(rUV, glyphIdx, useSDF));
     const bMask  = smoothstep(float(0.5).sub(bAA), float(0.5).add(bAA), sampleGlyph(bUV, glyphIdx, useSDF));
     const luma   = col2.dot(vec3(0.333, 0.334, 0.333));
-    col2.assign(vec3(
+    // Letter cells skip chroma: rMask and bMask sample the rain glyph, not the letter.
+    col2.assign(select(isLetter, col2, vec3(
       col2.x.add(rMask.sub(mask).mul(luma)),
       col2.y,
       col2.z.add(bMask.sub(mask).mul(luma)),
-    ));
+    )));
 
     // Edge emission glow — laser-etched holographic corona
     const edgeDist = abs(sdfG.sub(0.5));
