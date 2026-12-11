@@ -776,6 +776,8 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const isWriterCell = msgForm.greaterThan(float(0.5));
     const msgLatched  = isWriterCell.and(vMsgCell.x.greaterThan(float(0.5)));
     const latchAge    = vMsgCell.z;
+    // Interpolation can deliver an integer index as n − ε; round it before any floor or mod.
+    const msgGlyph    = floor(vMsgCell.y.add(0.5));
     // Latched glyph-form cell past the settle time shows its letter from uMsgAtlas.
     const isLetter    = msgLatched.and(msgForm.lessThan(float(1.5)))
       .and(latchAge.greaterThanEqual(uMsgSettleTime));
@@ -860,7 +862,7 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     // Latched writer cells: dot form uses the rain-atlas index from the vertex stage;
     // glyph form shows the mutating rain glyph until it switches to its letter.
     const glyphIdx = select(msgLatched,
-      select(msgForm.greaterThan(float(1.5)), vMsgCell.y, mutGlyph),
+      select(msgForm.greaterThan(float(1.5)), msgGlyph, mutGlyph),
       baseOrMut,
     ).toVar('glyphIdx');
 
@@ -1024,9 +1026,12 @@ export function buildGlyphMaterial(uniforms, atlasTexture, opts = {}) {
     const aa   = float(0.5).div(glyphScreenPxRange(spinFace, glyphIdx));
     // Letter atlas: same cell UV mapping as glyphAtlasUV (flipY false), alpha = coverage.
     const letterSU = select(frontFacing, vUvRain.x, float(1).sub(vUvRain.x));
+    // Row from (index + 0.5) / cols, so GPU division error cannot drop a whole row.
+    const letterRow = floor(msgGlyph.add(0.5).div(uMsgAtlasGrid.x));
+    const letterCol = msgGlyph.sub(letterRow.mul(uMsgAtlasGrid.x));
     const letterUV = vec2(
-      mod(vMsgCell.y, uMsgAtlasGrid.x).add(letterSU).div(uMsgAtlasGrid.x),
-      floor(vMsgCell.y.div(uMsgAtlasGrid.x)).add(float(1).sub(vUvRain.y)).div(uMsgAtlasGrid.y),
+      letterCol.add(letterSU).div(uMsgAtlasGrid.x),
+      letterRow.add(float(1).sub(vUvRain.y)).div(uMsgAtlasGrid.y),
     );
     const letterA = texture(uMsgAtlas, letterUV).a;
     const mask = select(isLetter, letterA,
