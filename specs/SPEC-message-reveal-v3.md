@@ -523,17 +523,31 @@ changes); rain without messages must keep working.
   messages up to 2048 s (there `showMessage` shortens `holdDuration` so `tEnd − t0 ≤ 2048` and
   warns; if a hold of 0 still exceeds 2048 s, it warns and ignores the message as it does an
   empty one) and splits `mask` into three 8-bit parts; the extra halves go in a fourth texel.
-- **Unverified**: canvas letter atlas sharpness at `letterHeight` above 0.15 with linear
-  filtering; an SDF bake is the fallback if edges look soft.
+- **Measured 2026-12-11, waits for the owner judgement**: canvas letter atlas sharpness at
+  `letterHeight` above 0.15 with linear filtering; an SDF bake is the fallback if edges look
+  soft. The letter atlas cell is 128 px high. At 960×540 a 0.40 letter is about 135 px high
+  (1.05× magnification); at 1920×1080 it is about 235 px (1.8×). The 10–90 % rise across the
+  left stem of `N` at 1920×1080 is 12 px at 0.15 and 28 px at 0.40, so the edge widens with
+  letter size; this metric is not calibrated and includes bloom. Evidence:
+  `memory/evidence-message-reveal-v3/s8-letter-sharpness.jpg` (`sharp.mjs`).
 - **Visual tuning**: quad width (`uCellW · 2.2 · s` = 0.264 s) is larger than the lane pitch
   in both forms: dot form 0.148 s (`dotPitch` 1.0, 1.8×) and glyph form about 0.079 s at the
   default font (3.3×). Rain glyphs on unlatched cells of adjacent lanes overlap during write
   and erase passes. Tune `dotPitch` and judge the glyph-form passes in T7.
 - **Cost**: the writer block adds `msgCapacity · nRows` instances (15,360 at defaults, +21 %
-  vertex invocations at `nCols` 600); idle writer cells cull at the first branch. Measure
-  frame time before and after T3.
-- The trail-window cull now takes the minimum of two head distances; check that the
-  `maxVisible` bound still culls rows outside both trails.
+  vertex invocations at `nCols` 600); idle writer cells cull at the first branch. Measured
+  2026-12-11 (headful Chrome 146, RTX 4070 SUPER, 960×540, vsync and frame-rate limit off,
+  3 repeats of 8 s, alternate order; `cost.mjs`, `cost-*.json` in the evidence folder). WebGPU
+  mean frame time: `1483c73` (before T2) 1.277–1.299 ms; HEAD idle capacity 128
+  1.255–1.322 ms; HEAD with a two-line message held 1.292–1.315 ms; HEAD idle capacity 256
+  1.262–1.306 ms. The difference is inside the repeat spread (about 0.07 ms). WebGL2 stayed
+  capped at 60 fps with the same flags, so its cost is not measured; all four cases hold a
+  mean of 16.6–18.0 ms.
+- The trail-window cull now takes the minimum of two head distances. Checked 2026-12-11 by
+  reading `matrix-rain-tsl.js` (writer branch): `dist` is the distance to the nearest head
+  that has passed the cell, so `dist ≤ maxVisible` keeps the union of the two trail windows
+  and culls rows ahead of both heads, rows between the heads beyond the write trail, and rows
+  beyond the erase trail.
 
 ## 9. Reviewer file list
 

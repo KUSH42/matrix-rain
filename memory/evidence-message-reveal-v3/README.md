@@ -24,4 +24,6 @@ node ac2latin.mjs 8773 webgpu            # Latin glyph and dot form (optional 3r
 | `t7-webgpu-ac3-head-overlay.jpg` | Reveal and rain-clear frames with projected head (red) and ±1 row (yellow) marks |
 | `t7-ac2-both-backends.jpg` | CJK glyph and dot form, WebGPU and WebGL2 |
 | `t7-latin-both-forms.jpg` | `WAKE UP NEO` glyph and dot form, WebGPU and WebGL2; owner accepted AC-2 from this and the CJK sheet 2026-12-11 |
+| `s8-letter-sharpness.jpg` | Glyph-form `N` at letterHeight 0.08/0.15/0.25/0.40, 960×540, 2× nearest; right: 0.40 at 1920×1080, 1:1 (`sharp.mjs`) |
+| `cost-webgpu.json`, `cost-webgl2.json` | §8 frame-time runs (`cost.mjs`; needs the `1483c73` tree served on 8774) |
 | `fix-glyph-index-before-after.jpg` | After commits `08145a2` and `2d17638`: `NEOXYZ` then `NEO`, and `NEO` after a mid-message `setCharSet` |
