@@ -1,6 +1,7 @@
 # SPEC-message-reveal-reference — Message Reveal System (Reference)
 
 **Status:** Implemented
+**Superseded by**: `SPEC-message-reveal-v3.md` (writer columns, 2026-12).
 **Files:** `matrix-rain-webgpu.js` (state machine, JS-side column assignment), `matrix-rain-tsl.js` (shader, `aLockState` attribute, lock-head glyph override, band suppression, scramble-settle, fade)
 
 ---

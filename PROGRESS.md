@@ -183,6 +183,14 @@ All items go in `specs/` before implementation.
   - `matrix-rain-webgpu.js`: added `case 'hebrew':` to `charToGlyphIdx` — previously fell through to `default: return -1`, making all Hebrew glyphs unmappable in `showMessage()`; fix uses `indexOf` against `HEBREW_BASE`/`HEBREW_FINAL` strings (non-contiguous Unicode block requires table lookup, not arithmetic)
   - `matrix-rain-webgpu.js`: removed `_flyRadius` dead-write from `CameraController` constructor and `setFlythrough()` — `_tickFly` never read this property; the documented `radius` parameter silently had no effect
 
+- [x] **SPEC-message-reveal-v3** — writer columns replace column locking (supersedes the earlier message reveal specs)
+  - `matrix-rain-message.js` (new): layout, lanes, schedule, column data packing, `MESSAGE_DEFAULTS`; `matrix-rain-dotfont.js` (new): 5×7 dot font
+  - `matrix-rain-geometry.js`: writer block `[nCols, nCols + msgCapacity)` replaces the reserve ring; `clampTrailRange` shared
+  - `matrix-rain-tsl.js`: writer vertex branch and cell fragment, letter atlas sampling, backdrop dim; lock, band, fade and freeze-trail paths removed
+  - `matrix-rain-webgpu.js`: `showMessage`/`clearMessage`/`queueMessage`/`setMessageCapacity`, letter atlas, message plane, state machine; slogan cycles chain on `onComplete`
+  - `matrix-3d.html`, `def.json`, `latest.json`: message panel with form, anchor, letter height, cascade, exit cascade
+  - Removed: `showVerticalMessage`, `setMessageReserves`, `setMsgBandSuppress`, `setMsgSettleSharpness`, `setSettleSetBlend`, `setMsgFadeSpread`, and the old `showMessage` options (spec §4)
+
 - [x] **SPEC-message-reveal-improvements** — 12 improvements across 4 themes (11 implemented; C3 vertical text included as bonus)
   - **A1 Cascade direction**: `cascadeDir` opt ('left'|'right'|'center-out'|'rain'); `revealDelay` per slot; gates fallback + reserve-claim
   - **A2 Trail boost**: `uMsgTrailBoost`/`uMsgTrailDecay` uniforms; fragment boost block on `isLockTrail` cells; `setMsgTrailBoost` handle

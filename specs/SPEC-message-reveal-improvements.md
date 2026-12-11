@@ -1,6 +1,7 @@
 # SPEC — Message Reveal Improvements (Round 2)
 
 **Status**: Implemented
+**Superseded by**: `SPEC-message-reveal-v3.md` (writer columns, 2026-12).
 **Priority**: Mixed (see priority table)
 **Depends on**: SPEC-message-reveal-reference.md (implemented), SPEC-message-reveal-improvements (Changes 1–4, implemented)
 

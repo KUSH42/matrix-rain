@@ -1,6 +1,7 @@
 # SPEC — Message Reveal Rework
 
 ## Status: IMPLEMENTED
+**Superseded by**: `SPEC-message-reveal-v3.md` (writer columns, 2026-12).
 
 ## Motivation
 

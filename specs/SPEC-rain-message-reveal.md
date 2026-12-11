@@ -1,6 +1,7 @@
 # SPEC — Rain-Integrated Message Reveal
 
 **Status**: Draft
+**Superseded by**: `SPEC-message-reveal-v3.md` (writer columns, 2026-12).
 **Replaces**: `SPEC-message-reveal.md` (IMPLEMENTED — overlay-mesh approach)
 
 ---

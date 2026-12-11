@@ -1,0 +1,24 @@
+# Message reveal v3 — browser evidence (T7)
+
+Run on 2026-12-11 in headful Chrome 146 (Playwright `chromium-1212`) on an NVIDIA RTX 4070
+SUPER, WebGPU backend and forced WebGL2 backend (`navigator.gpu` removed before page load).
+Revision: `2d17638`. Spec: `specs/SPEC-message-reveal-v3.md` §6–§7.
+
+The scripts need a served copy of the repo in which `matrix-rain-webgpu.js` sets
+`window.__u = uniforms` after `makeUniforms`; the tests freeze the clock and step `uTime`.
+
+```bash
+python3 -m http.server 8773              # in the patched copy
+node t7.mjs 8773 webgpu out              # AC-1, AC-2, AC-4, AC-6, AC-9 screenshots
+node t7.mjs 8773 webgl2 out
+node ac3b.mjs 8773 webgpu ac3b           # AC-3 frames + projected head positions
+python3 ac3b.py                          # AC-3 measurement (expects ac3b/ beside it)
+```
+
+| File | Content |
+|---|---|
+| `t7-<backend>-ac1-ac2-ac4.jpg` | Hold frames: `WAKE UP NEO` on matrixcode, matrix1999, latin, ascii; two lines; CJK glyph form; CJK dot form (crop) |
+| `t7-webgpu-ac2-dot-full.jpg` | CJK dot form, full frame |
+| `t7-<backend>-ac6-ac9.jpg` | World anchor before/after 30° orbit; camera anchor before/after; motion effects off/max |
+| `t7-webgpu-ac3-head-overlay.jpg` | Reveal and rain-clear frames with projected head (red) and ±1 row (yellow) marks |
+| `fix-glyph-index-before-after.jpg` | After commits `08145a2` and `2d17638`: `NEOXYZ` then `NEO`, and `NEO` after a mid-message `setCharSet` |

@@ -18,6 +18,8 @@ matrix-rain-webgpu/
 ├── matrix-rain-webgpu.js        # Public API + PostProcessing wiring + RAF loop
 ├── matrix-rain-tsl.js           # TSL glyph material: vertex + fragment Fns, uniforms
 ├── matrix-rain-passes-tsl.js    # TSL post-processing pass builders (heat, phosphor, soften, streaks, holo, god rays)
+├── matrix-rain-message.js       # Message layout, lanes, schedule, column data packing, MESSAGE_DEFAULTS (pure JS)
+├── matrix-rain-dotfont.js       # 5×7 dot font table for ASCII 32–126 (dot letter form)
 ├── matrix-rain-presets.js       # PRESETS table (default/matrix1999/ghost/overdrive) + applyPreset helper
 ├── demo.html                    # Standalone demo with controls panel
 ├── data/
@@ -114,8 +116,8 @@ about behavior, defaults, or new features. If a feature does not fit one of
 these layers, document the new ownership before you add it.
 
 1. Geometry identity: cluster seeds, squad seeds, and per-column seeds.
-2. Activation gates: density, spawn wave, startup cascade, frustum visibility,
-   and message reserve conditions.
+2. Activation gates: density, spawn wave, startup cascade, and frustum
+   visibility.
 3. Base speed: `aSpeed` and cluster speed range.
 4. Speed modulation: breathing, burst participation, radial zone speed, and
    speed entrainment. These combine multiplicatively.
@@ -125,10 +127,11 @@ these layers, document the new ownership before you add it.
 7. Global cycle override: scan phase lock.
 8. Directional interpretation: reverse chance.
 9. Positional offsets: head wave, then category-C spatial transforms.
-10. Hard overrides: message lock and frozen state.
+10. Hard overrides: message writer columns and frozen state.
 
-This precedence is normative. Message lock and frozen state beat scan phase
-lock. Scan phase lock beats ordinary motion layers. Head wave is the primary
+This precedence is normative. Message writer columns and frozen state beat
+scan phase lock. Writer columns (the block after the `nCols` rain columns) are
+layer 10 for their whole life and skip layers 2–9. Scan phase lock beats ordinary motion layers. Head wave is the primary
 ordinary positional sweep, while speed entrainment stays speed-only.
 
 ---
@@ -234,7 +237,7 @@ Returns a control handle with methods below.
 | `setEolFlash(v)` | Terminal flash intensity 0–2 (0 = off, default 0.6) |
 | `setEolFreezeStart(v)` | Cycle phase at which head glyph freezes 0–1 (1 = off, default 0.80) |
 | `setEolFadeStart(v)` | Cycle phase at which death fade begins 0.5–1 (default 0.88) |
-| `setMessageReserves(n)` | Pre-allocate reserve pool size (integer ≥ 1, capped at nCols/4); no-op with console.warn while message is active |
+| `setMessageCapacity(n)` | Writer column count; rebuilds geometry; no-op with console.warn while a message is active |
 | `setShimmerAmt(v)` | Lateral shimmer amplitude 0–0.15 world units (0 = off) |
 | `setShimmerFreq(v)` | Shimmer oscillation frequency 0.5–8.0 Hz |
 | `setInversionChance(v)` | Fraction of cells rendered inverted 0–1 (0 = off) |
@@ -256,22 +259,21 @@ Returns a control handle with methods below.
 | `setMorseRate(v)` | Morse base cycle rate 0.5–4.0 Hz |
 | `setMorseFlicker(enabled, rate?, amt?)` | **Deprecated.** Use `setMorseAmt`/`setMorseRate` instead. |
 | `setSpiral(amt, rate?, pitch?)` | Orbital spiral: amt 0–1, rate 0–0.5 rad/s, pitch 0–2π rad. Use amt=0 to disable. |
-| `setMsgTrailBoost(boost, decay?)` | A2: Locked-column trail brightness near head 0–3 (0=off, default); decay 1–20 (default 8) |
-| `setSettleSetBlend(v)` | A3: Scramble set narrowing 0=full atlas, 1=same atlas row as target glyph |
-| `setMsgFadeSpread(v)` | B1: Stagger window for per-column fade in seconds (0=simultaneous) |
-| `queueMessage(text, opts?)` | C2: Enqueue message; fires immediately if idle, otherwise appended to queue |
-| `clearQueue()` | C2: Clear pending message queue (does not cancel active message) |
-| `showVerticalMessage(text, opts?)` | C3: Display word vertically along one column; opts: xFrac, yFrac, holdDuration, fadeDuration, onHold, onComplete |
+| `setMsgTrailBoost(boost, decay?)` | Writer column trail brightness near the head 0–3 (0 = off, default); decay 1–20 (default 8) |
+| `showMessage(textOrLines, opts?)` | Writer columns write the text on a plane in front of the camera, hold it, and erase it. Returns `cancel()`. Options below. |
+| `clearMessage({ exit?, fadeDuration? })` | End the active message: `exit: 'rain'` (default) erases with the write heads, `'fade'` fades over `fadeDuration` s (default 0.8) |
+| `queueMessage(textOrLines, opts?)` | Enqueue a message; starts at once if idle |
+| `clearQueue()` | Clear the pending queue (does not end the active message) |
 
-**New `showMessage` opts (Round 2)**:
-- `cascadeDir` (A1): `'left'|'right'|'center-out'|'rain'` — fallback eligibility order
-- `fadeSpread` (B1): stagger window in seconds (0=simultaneous)
-- `fadeDir` (B1): `'left'|'right'|'center-out'|'random'`
-- `exitGlitch` (B2): `true` to fire glitch at hold→fading
-- `exitGlitchIntensity` / `exitGlitchDuration` (B2): glitch strength/duration
-- `freezeTrailDuration` (B3): seconds to hold trail after fade completes
-- `onHold` (C1): callback at revealing→holding
-- `onComplete` (C1): callback after fade completes
+**`showMessage` options** (owner: `specs/SPEC-message-reveal-v3.md` §4; defaults in
+`MESSAGE_DEFAULTS`, `matrix-rain-message.js`):
+- `letterForm`: `'glyph'` (letters from a canvas letter atlas) or `'dot'` (5×7 dot font, 12×12 raster outside ASCII)
+- `layout`: `'horizontal'` or `'vertical'`; `anchor`: `'world'` (default) or `'camera'`
+- `xFrac`, `yFrac`, `letterHeight`, `lineSpacing` (whole rows), `msgDepth`, `font`
+- `cascade` / `exitCascade`: `'left'|'right'|'center-out'|'random'|'rain'`
+- `revealDuration`, `holdDuration`, `releaseSpread`, `writeSpeed`, `settleTime`, `dotMutateHz`
+- `boost`, `dimBackdrop`, `exitGlitch`, `seed`
+- `onHold()`; `onComplete(reason)` with reason `'done'`, `'cleared'`, or `'replaced'`
 
 **Note**: `setHeat`, `setSoften`, `setStreaks`, `setHoloAberration`, `setGodRays`, `setBurstBloom`, `setPhosphorDecay`, `setBloomThreshold`, `setBloomStrength`, `setRadialChroma`, `setAtmosphericFog`, `setDust`, `setInterlace`, `setBloomBreath` are no-ops (silent) in `'crt'` and `'none'` modes.
 
@@ -303,7 +305,7 @@ Tears down the instance registered on `element`.
 | Heat `uHeatAmt` | `0.004` | |
 | Streak `uStreakAmt` | `0.055` | |
 | God rays `uExposure` | `0.45` | |
-| `uMsgBoost` | `2.0` | Brightness multiplier in message region (was 3.0 before message-reveal rework) |
+| `uMsgBoost` | `2.0` | Brightness multiplier for latched writer cells; `boost` option sets it at show time |
 | `uContagionStrength` | `0.35` | Cluster burst participation 0–1; 0 = off. Legacy name preserves API compatibility. |
 | `uClusterHueRange` | `18.0` | Max hue rotation per cluster in degrees; 0 = monochrome |
 | `uClusterBrightRange` | `0.35` | Brightness bias magnitude; 0 = uniform brightness |
@@ -313,10 +315,6 @@ Tears down the instance registered on `element`.
 | `uEntrainCrests` | `3.0` | Number of speed-entrainment bands around the shell 1–12 |
 | `uSquadCoherence` | `0.3` | 0 = full squad phase lock, 1 = individual random |
 | `uSpawnWaveFront` | `2.0` | Spawn wave gate; 2.0 = all active, < 0 = all suppressed |
-| `uMsgCascadeMode` | `0.0` | 0=wave, 1=radial, 2=column |
-| `uMsgSettleSharpness` | `4.0` | Per-cell crystallisation speed |
-| `uMsgCenter` | `(0.5, 0.5)` | Message centre in screen UV (for radial mode) |
-| `uMsgWorldXMin/Max` | `−8/8` | World X range for column cascade ordering |
 | `uEolFlash` | `0.6` | Terminal flash intensity; 0 = off |
 | `uEolFreezeStart` | `0.80` | Head glyph freeze threshold; 1.0 = off |
 | `uEolFadeStart` | `0.88` | Death fade start threshold (was hardcoded) |
@@ -342,12 +340,22 @@ Tears down the instance registered on `element`.
 | `uSpiralAmt` | `0.0` | Spiral orbital amplitude 0–1 |
 | `uSpiralRate` | `0.1` | Spiral angular velocity rad/s |
 | `uSpiralPitch` | `π` | Spiral phase spread per unit of aSpawnTheta |
-| `uMsgTrailBoost` | `0.0` | A2: Trail brightness multiplier for locked columns 0–3 (0=off) |
+| `uMsgTrailBoost` | `0.0` | Writer column trail brightness multiplier 0–3 (0 = off) |
 | `uMsgTrailDecay` | `8.0` | A2: Trail boost decay rate away from head 1–20 |
-| `uSettleSetBlend` | `0.0` | A3: Scramble set narrowing 0=full atlas, 1=same row as target |
-| `uMsgFadeStart` | `0.0` | B1: Absolute uTime when per-column staggered fade began |
-| `uMsgFadeDuration` | `1.0` | B1: Staggered fade duration in seconds |
-| `uMsgFading` | `0.0` | B1: 1=per-column fade active, 0=use uMsgRevealProgress global |
+| `uMsgActive` | `0.0` | 1 while a message is not idle |
+| `uMsgStart` | `1e9` | First writer column index; init and `rebuildGeom` set `nCols` |
+| `uMsgColTex` | 1×1 zero texture | Writer column data, 3 RGBA float texels per column (spec §3.5) |
+| `uMsgCellW`, `uMsgCellH` | `0.12`, `0.08` | Show-time copies of `uCellW`, `uCellH` |
+| `uMsgOrigin` | `(0, 0, 0)` | Message plane origin |
+| `uMsgRight` | `(1, 0, 0)` | Message plane right vector |
+| `uMsgAtlas` | 1×1 transparent texture | Letter atlas for glyph form (spec §3.7) |
+| `uMsgAtlasGrid` | `(1, 1)` | Letter atlas grid columns, rows |
+| `uMsgSettleTime` | `0.25` | Seconds before a latched glyph-form cell shows its letter |
+| `uMsgDotHz` | `2.0` | Dot-form latched glyph change rate |
+| `uMsgFade` | `0.0` | `exit: 'fade'` ramp 0–1 |
+| `uMsgRect` | `(0, 0, 0, 0)` | Backdrop rectangle, screen UV |
+| `uMsgPlaneDist` | `0.0` | View depth of the message plane |
+| `uMsgDim` | `0.0` | Backdrop dim amount (spec §3.10) |
 
 ---
 
