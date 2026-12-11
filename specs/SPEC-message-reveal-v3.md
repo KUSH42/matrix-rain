@@ -523,7 +523,7 @@ changes); rain without messages must keep working.
   messages up to 2048 s (there `showMessage` shortens `holdDuration` so `tEnd − t0 ≤ 2048` and
   warns; if a hold of 0 still exceeds 2048 s, it warns and ignores the message as it does an
   empty one) and splits `mask` into three 8-bit parts; the extra halves go in a fourth texel.
-- **Measured 2026-12-11, waits for the owner judgement**: canvas letter atlas sharpness at
+- **Accepted by the owner 2026-12-11 (no SDF bake)**: canvas letter atlas sharpness at
   `letterHeight` above 0.15 with linear filtering; an SDF bake is the fallback if edges look
   soft. The letter atlas cell is 128 px high. At 960×540 a 0.40 letter is about 135 px high
   (1.05× magnification); at 1920×1080 it is about 235 px (1.8×). The 10–90 % rise across the
