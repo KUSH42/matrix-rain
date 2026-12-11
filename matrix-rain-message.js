@@ -19,7 +19,7 @@ export const QUAD_H_FACTOR = 2.2;
 /** Row step factor: rs = uCellH · ROW_STEP_FACTOR (`cellStep` in matrix-rain-tsl.js, no jitter). */
 export const ROW_STEP_FACTOR = 1.85;
 /** Dot-form lane pitch in row units (visual tuning item, spec §8). */
-export const DOT_PITCH = 1.0;
+export const DOT_PITCH = 1.25;
 /** Largest number of mask rows one writer column holds. */
 export const MASK_ROWS = 24;
 /** Side length of the canvas dot raster for characters outside ASCII 32–126. */

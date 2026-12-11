@@ -145,7 +145,7 @@ the `xFrac` offset `(xFrac − 0.5) · Wfit`. Default `xFrac` 0.5, `yFrac` 0.5.
 - Scale `s = letterHeight · H0 / (rows · rs)`. Default `letterHeight = 0.25` gives `s ≈ 1.0`
   with the 5×7 font at FOV 45° and depth 5, so dots look like ordinary rain cells.
 - Lane pitch `dotPitch · s · rs`. `dotPitch` is an internal constant in
-  `matrix-rain-message.js`, value 1.0 (visual tuning item, §8).
+  `matrix-rain-message.js`, value 1.25 (owner choice 2026-12-11, §8).
 - Line gap: 2 rows. Lines share one lane grid as in §3.4.1.
 - Latched dot cells show rain-atlas glyphs that change at `dotMutateHz` (default 2 Hz).
 
@@ -530,10 +530,13 @@ changes); rain without messages must keep working.
   left stem of `N` at 1920×1080 is 12 px at 0.15 and 28 px at 0.40, so the edge widens with
   letter size; this metric is not calibrated and includes bloom. Evidence:
   `memory/evidence-message-reveal-v3/s8-letter-sharpness.jpg` (`sharp.mjs`).
-- **Visual tuning**: quad width (`uCellW · 2.2 · s` = 0.264 s) is larger than the lane pitch
-  in both forms: dot form 0.148 s (`dotPitch` 1.0, 1.8×) and glyph form about 0.079 s at the
-  default font (3.3×). Rain glyphs on unlatched cells of adjacent lanes overlap during write
-  and erase passes. Tune `dotPitch` and judge the glyph-form passes in T7.
+- **Visual tuning, done 2026-12-11**: quad width (`uCellW · 2.2 · s` = 0.264 s) is larger
+  than the lane pitch in both forms, so rain glyphs on adjacent lanes overlap during write and
+  erase passes. The owner chose `dotPitch` 1.25 (lane pitch 0.185 s, 1.4× overlap) from 1.0,
+  1.25, 1.5 and 1.78: glyphs stop touching, the 5×7 letter keeps a width/height of 0.89, and
+  long text shrinks 20 % more to fit (`WAKE UP NEO` scale 0.65 → 0.52). Evidence:
+  `memory/evidence-message-reveal-v3/s8-dot-pitch.jpg` (`pitch.mjs`, needs a
+  `globalThis.__dotPitch` hook in `pitchOf`). Glyph-form passes were judged in T7.
 - **Cost**: the writer block adds `msgCapacity · nRows` instances (15,360 at defaults, +21 %
   vertex invocations at `nCols` 600); idle writer cells cull at the first branch. Measured
   2026-12-11 (headful Chrome 146, RTX 4070 SUPER, 960×540, vsync and frame-rate limit off,
