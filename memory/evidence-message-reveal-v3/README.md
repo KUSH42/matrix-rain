@@ -13,6 +13,7 @@ node t7.mjs 8773 webgpu out              # AC-1, AC-2, AC-4, AC-6, AC-9 screensh
 node t7.mjs 8773 webgl2 out
 node ac3b.mjs 8773 webgpu ac3b           # AC-3 frames + projected head positions
 python3 ac3b.py                          # AC-3 measurement (expects ac3b/ beside it)
+node ac2latin.mjs 8773 webgpu            # Latin glyph and dot form (optional 3rd arg: text)
 ```
 
 | File | Content |
@@ -21,4 +22,6 @@ python3 ac3b.py                          # AC-3 measurement (expects ac3b/ besid
 | `t7-webgpu-ac2-dot-full.jpg` | CJK dot form, full frame |
 | `t7-<backend>-ac6-ac9.jpg` | World anchor before/after 30° orbit; camera anchor before/after; motion effects off/max |
 | `t7-webgpu-ac3-head-overlay.jpg` | Reveal and rain-clear frames with projected head (red) and ±1 row (yellow) marks |
+| `t7-ac2-both-backends.jpg` | CJK glyph and dot form, WebGPU and WebGL2 |
+| `t7-latin-both-forms.jpg` | `WAKE UP NEO` glyph and dot form, WebGPU and WebGL2; owner accepted AC-2 from this and the CJK sheet 2026-12-11 |
 | `fix-glyph-index-before-after.jpg` | After commits `08145a2` and `2d17638`: `NEOXYZ` then `NEO`, and `NEO` after a mid-message `setCharSet` |
